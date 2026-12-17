@@ -53,7 +53,7 @@ export default async function PodcastPage({ params }: { params: Promise<{ locale
           {p.description ? <p>{p.description}</p> : null}
           <small>{t('episodesCount', { count: p.totalEpisodes })}</small>
           {p.categories?.length ? <nav className="category-chips detail-categories" aria-label={t('categories')}>{p.categories.map(({category}) => <Link key={category.slug} href={`/${locale}/explore?category=${encodeURIComponent(category.slug)}`}>{category.name}</Link>)}</nav> : null}
-          <div className="detail-actions"><PodcastSubscriptionButton podcastId={p.id} locale={loc} />{communityGroup&&<Link className="listener-secondary-action" href={`/${locale}/groups/${communityGroup.id}`}>{t('community')} · {communityGroup._count.members}</Link>}</div>
+          <div className="detail-actions"><PodcastSubscriptionButton podcastId={p.id} locale={loc} /><a className="listener-secondary-action" href={`${(process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api/v1').replace(/\/api\/v1\/?$/, '')}/api/v1/feeds/${p.slug}.xml`} target="_blank" rel="noreferrer">RSS</a>{communityGroup&&<Link className="listener-secondary-action" href={`/${locale}/groups/${communityGroup.id}`}>{t('community')} · {communityGroup._count.members}</Link>}</div>
         </div>
       </header>
       <section className="listener-section">

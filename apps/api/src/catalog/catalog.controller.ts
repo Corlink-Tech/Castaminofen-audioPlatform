@@ -1,17 +1,22 @@
-import { Inject, Controller, Get, Post, Patch, Delete, Param, Query, Body, Req, UseGuards, ParseIntPipe, DefaultValuePipe } from '@nestjs/common';
+import { Inject, Controller, Get, Post, Patch, Delete, Param, Query, Body, Req, Res, Headers, UseGuards, ParseIntPipe, DefaultValuePipe, BadRequestException } from '@nestjs/common';
 import { ApiExtraModels, ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
 import type { AuthenticatedRequest } from '../common/guards/access-token.guard';
 import { AccessTokenGuard } from '../common/guards/access-token.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { CatalogService } from './catalog.service';
-import { CreatePodcastDto, CreateEpisodeDto, UpdatePodcastDto, UpdateEpisodeDto } from './catalog.dto';
+import { CreatePodcastDto, CreateEpisodeDto, UpdatePodcastDto, UpdateEpisodeDto, CreatePodcastMediaUploadDto, ConfirmPodcastMediaUploadDto } from './catalog.dto';
+import { AvatarStorageService } from '../social/avatar-storage.service';
 
 @ApiExtraModels(CreatePodcastDto, CreateEpisodeDto, UpdatePodcastDto, UpdateEpisodeDto)
 @ApiTags('Catalog')
 @Controller('catalog')
 export class CatalogController {
-  constructor(@Inject(CatalogService) private readonly catalog: CatalogService) {}
+  constructor(
+    @Inject(CatalogService) private readonly catalog: CatalogService,
+    @Inject(AvatarStorageService) private readonly mediaStorage: AvatarStorageService
+  ) {}
 
   @Get('categories') categories() { return this.catalog.listCategories(); }
   @Get('search') searchAll(@Query('q') q = '') { return this.catalog.searchAll(q); }
@@ -34,6 +39,44 @@ export class CatalogController {
   @Get('episodes/:id') episode(@Param('id') id:string) { return this.catalog.getEpisode(id); }
 
   @Get('podcasts/:slug') podcast(@Param('slug') slug:string) { return this.catalog.getPodcast(slug); }
+  @Get('podcasts/:slug/cover')
+  async podcastCover(@Param('slug') slug:string, @Res() res:Response) {
+    const key = await this.catalog.findPodcastCoverObject(slug);
+    if (!key) return res.status(404).end();
+    const image = await this.mediaStorage.readObject(key);
+    if (!image) return res.status(404).end();
+    res.setHeader('Content-Type', image.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(image.status).send(image.body);
+  }
+  @Get('episodes/:id/cover')
+  async episodeCover(@Param('id') id:string, @Res() res:Response) {
+    const key = await this.catalog.findEpisodeCoverObject(id);
+    if (!key) return res.status(404).end();
+    const image = await this.mediaStorage.readObject(key);
+    if (!image) return res.status(404).end();
+    res.setHeader('Content-Type', image.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(image.status).send(image.body);
+  }
+  @Get('episodes/:id/audio')
+  async episodeAudio(@Param('id') id:string, @Headers('range') range:string|undefined, @Res() res:Response) {
+    const key = await this.catalog.findEpisodeAudioObject(id);
+    if (!key) return res.status(404).end();
+    const media = await this.mediaStorage.readObject(key, range);
+    if (!media) return res.status(404).end();
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', media.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (media.contentRange) res.setHeader('Content-Range', media.contentRange);
+    if (media.contentLength) res.setHeader('Content-Length', media.contentLength);
+    return res.status(media.status).send(media.body);
+  }
 }
 
 @ApiTags('Creator podcasts')
@@ -41,7 +84,10 @@ export class CatalogController {
 @UseGuards(AccessTokenGuard, PermissionsGuard)
 @Controller('organizations/:organizationId/podcasts')
 export class CreatorPodcastsController {
-  constructor(@Inject(CatalogService) private readonly catalog: CatalogService) {}
+  constructor(
+    @Inject(CatalogService) private readonly catalog: CatalogService,
+    @Inject(AvatarStorageService) private readonly mediaStorage: AvatarStorageService
+  ) {}
 
   @Post()
   @RequirePermissions('podcast.create')
@@ -59,6 +105,55 @@ export class CreatorPodcastsController {
   @RequirePermissions('podcast.update')
   update(@Param('organizationId') organizationId:string, @Param('podcastId') podcastId:string, @Body() body:UpdatePodcastDto) {
     return this.catalog.updateForOrganization(organizationId,podcastId,body);
+  }
+
+  @Post(':podcastId/media/upload-url')
+  @RequirePermissions('podcast.update')
+  createMediaUpload(
+    @Param('organizationId') organizationId:string,
+    @Param('podcastId') podcastId:string,
+    @Req() req:AuthenticatedRequest,
+    @Body() body:CreatePodcastMediaUploadDto
+  ) {
+    return this.mediaStorage.createPodcastMediaUpload({
+      userId:req.auth.userId, organizationId, podcastId, ...(body.episodeId ? {episodeId:body.episodeId} : {}),
+      kind:body.kind, contentType:body.contentType, size:body.size
+    });
+  }
+
+  @Post(':podcastId/media/confirm')
+  @RequirePermissions('podcast.update')
+  confirmMediaUpload(
+    @Param('organizationId') organizationId:string,
+    @Param('podcastId') podcastId:string,
+    @Req() req:AuthenticatedRequest,
+    @Body() body:ConfirmPodcastMediaUploadDto
+  ) {
+    return this.mediaStorage.confirmPodcastMediaUpload({
+      userId:req.auth.userId, organizationId, podcastId, objectKey:body.objectKey,
+      ...(body.durationSeconds !== undefined ? {durationSeconds:body.durationSeconds} : {}),
+      ...(body.width !== undefined ? {width:body.width} : {}),
+      ...(body.height !== undefined ? {height:body.height} : {})
+    });
+  }
+
+  @Delete(':podcastId/media/podcast-cover')
+  @RequirePermissions('podcast.update')
+  removePodcastCover(@Param('organizationId') organizationId:string,@Param('podcastId') podcastId:string,@Req() req:AuthenticatedRequest) {
+    return this.mediaStorage.removePodcastMedia({userId:req.auth.userId,organizationId,podcastId,kind:'podcast-cover'});
+  }
+
+  @Delete(':podcastId/media/episode/:episodeId/:kind')
+  @RequirePermissions('podcast.update')
+  removeEpisodeMedia(
+    @Param('organizationId') organizationId:string,@Param('podcastId') podcastId:string,
+    @Param('episodeId') episodeId:string,@Param('kind') kind:string,@Req() req:AuthenticatedRequest
+  ) {
+    if (kind !== 'cover' && kind !== 'audio') throw new BadRequestException('Invalid episode media kind');
+    return this.mediaStorage.removePodcastMedia({
+      userId:req.auth.userId,organizationId,podcastId,episodeId,
+      kind:kind === 'cover' ? 'episode-cover' : 'episode-audio'
+    });
   }
 }
 
@@ -82,6 +177,12 @@ export class CreatorStudioController {
   @RequirePermissions('podcast.read')
   episodes(@Param('organizationId') organizationId: string, @Query('podcastId') podcastId?: string) { return this.catalog.listOrganizationEpisodes(organizationId, podcastId); }
 
+  @Get('podcasts/:podcastId/rss')
+  @RequirePermissions('podcast.read')
+  rss(@Param('organizationId') organizationId: string, @Param('podcastId') podcastId: string) {
+    return this.catalog.validateRssFeed(organizationId, podcastId);
+  }
+
   @Patch('episodes/:episodeId')
   @RequirePermissions('podcast.update')
   updateEpisode(@Param('organizationId') organizationId: string, @Param('episodeId') episodeId: string, @Body() input: UpdateEpisodeDto) {
@@ -92,5 +193,22 @@ export class CreatorStudioController {
   @RequirePermissions('podcast.update')
   deleteEpisode(@Param('organizationId') organizationId: string, @Param('episodeId') episodeId: string) {
     return this.catalog.deleteEpisode(organizationId, episodeId);
+  }
+}
+
+@ApiTags('Podcast feeds')
+@Controller('feeds')
+export class PodcastFeedController {
+  constructor(@Inject(CatalogService) private readonly catalog: CatalogService) {}
+
+  @Get(':slug')
+  async feed(@Param('slug') rawSlug:string, @Res() res:Response) {
+    const slug = rawSlug.endsWith('.xml') ? rawSlug.slice(0, -4) : rawSlug;
+    const generated = await this.catalog.generateRssFeed(slug);
+    res.setHeader('Content-Type', 'application/rss+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=900');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Last-Modified', generated.lastBuildDate);
+    return res.status(200).send(generated.xml);
   }
 }

@@ -1,4 +1,4 @@
-import { Inject, BadRequestException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { Inject, BadRequestException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 
@@ -172,5 +172,208 @@ export class AvatarStorageService {
     if (key?.startsWith(prefix)) await fetch(this.sign('DELETE', key, 60)).catch(() => undefined);
     await this.db.auditLog.create({ data: { actorUserId: userId, action: kind === 'cover' ? 'user.profile_cover_removed' : 'user.avatar_removed', targetType: 'user', targetId: userId } });
     return { removed: true };
+  }
+
+  async createPodcastMediaUpload(input: {
+    userId: string; organizationId: string; podcastId: string; episodeId?: string;
+    kind: 'podcast-cover' | 'episode-cover' | 'episode-audio'; contentType: string; size: number;
+  }) {
+    this.config();
+    const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+    const audioTypes = new Set(['audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/x-m4a', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/flac', 'audio/x-flac']);
+    const isImage = input.kind.endsWith('-cover');
+    if (isImage && !imageTypes.has(input.contentType)) throw new BadRequestException('Cover art must be JPEG, PNG or WebP');
+    if (!isImage && (!audioTypes.has(input.contentType))) throw new BadRequestException('Audio must be MP3, M4A, AAC, WAV, OGG or FLAC');
+    const maxBytes = isImage
+      ? (Number(process.env.PODCAST_COVER_MAX_BYTES) || 10 * 1024 * 1024)
+      : (Number(process.env.PODCAST_AUDIO_MAX_BYTES) || 500 * 1024 * 1024);
+    if (!Number.isSafeInteger(input.size) || input.size < 1 || input.size > maxBytes) {
+      throw new BadRequestException(isImage ? 'Cover art is outside the allowed size limit' : 'Audio is outside the allowed size limit');
+    }
+    const membership = await this.db.creatorMembership.findUnique({
+      where: { organizationId_userId: { organizationId: input.organizationId, userId: input.userId } },
+      include: { role: { include: { permissions: { include: { permission: true } } } } }
+    });
+    if (!membership) throw new ForbiddenException('Organization access denied');
+    const permitted = membership.role.permissions.some((item) => item.permission.key === 'podcast.update');
+    if (!permitted) throw new ForbiddenException('Podcast update permission is required');
+    const podcast = await this.db.podcast.findFirst({
+      where: { id: input.podcastId, organizationId: input.organizationId, deletedAt: null },
+      select: { id: true, slug: true }
+    });
+    if (!podcast) throw new NotFoundException('Podcast not found');
+    if (input.kind === 'episode-audio' || input.kind === 'episode-cover') {
+      if (!input.episodeId) throw new BadRequestException('Episode media requires an episode ID');
+      const episode = await this.db.episode.findFirst({ where: { id: input.episodeId, podcastId: podcast.id }, select: { id: true } });
+      if (!episode) throw new NotFoundException('Episode not found');
+    }
+    await this.db.podcastMediaUpload.deleteMany({ where: { userId: input.userId, expiresAt: { lt: new Date() }, usedAt: null } });
+    const active = await this.db.podcastMediaUpload.count({ where: { userId: input.userId, expiresAt: { gt: new Date() }, usedAt: null } });
+    if (active >= 10) throw new BadRequestException('Too many active podcast media upload attempts');
+    const ext = input.contentType === 'image/jpeg' ? 'jpg'
+      : input.contentType === 'image/png' ? 'png'
+      : input.contentType === 'image/webp' ? 'webp'
+      : input.contentType === 'audio/mpeg' ? 'mp3'
+      : input.contentType === 'audio/mp4' || input.contentType === 'audio/x-m4a' ? 'm4a'
+      : input.contentType === 'audio/aac' ? 'aac'
+      : input.contentType === 'audio/ogg' ? 'ogg'
+      : input.contentType === 'audio/flac' || input.contentType === 'audio/x-flac' ? 'flac'
+      : 'wav';
+    const objectKey = `podcasts/${podcast.id}/${input.kind}${input.episodeId ? `/${input.episodeId}` : ''}/${randomUUID()}.${ext}`;
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+    await this.db.podcastMediaUpload.create({ data: {
+      podcastId: podcast.id, episodeId: input.episodeId ?? null, userId: input.userId, kind: input.kind,
+      objectKey, contentType: input.contentType, expectedSize: BigInt(input.size), expiresAt
+    } });
+    const c = this.config();
+    const url = new URL(c.publicEndpoint.toString());
+    if (c.pathStyle) url.pathname = `${url.pathname.replace(/\/$/, '')}/${c.bucket}`;
+    else url.hostname = `${c.bucket}.${url.hostname}`;
+    const now = new Date();
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+    const date = amzDate.slice(0, 8);
+    const scope = `${date}/${c.region}/s3/aws4_request`;
+    const credential = `${c.accessKey}/${scope}`;
+    const expiration = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+    const policy = {
+      expiration,
+      conditions: [
+        { bucket: c.bucket }, { key: objectKey }, { 'Content-Type': input.contentType },
+        ['content-length-range', 1, maxBytes],
+        { 'x-amz-algorithm': 'AWS4-HMAC-SHA256' }, { 'x-amz-credential': credential }, { 'x-amz-date': amzDate }
+      ]
+    };
+    const encodedPolicy = Buffer.from(JSON.stringify(policy)).toString('base64');
+    const kDate = this.hmac(`AWS4${c.secretKey}`, date);
+    const kRegion = this.hmac(kDate, c.region);
+    const kService = this.hmac(kRegion, 's3');
+    const kSigning = this.hmac(kService, 'aws4_request');
+    const signature = createHmac('sha256', kSigning).update(encodedPolicy).digest('hex');
+    return {
+      uploadUrl: url.toString(),
+      fields: { key: objectKey, 'Content-Type': input.contentType, 'x-amz-algorithm': 'AWS4-HMAC-SHA256', 'x-amz-credential': credential, 'x-amz-date': amzDate, policy: encodedPolicy, 'x-amz-signature': signature },
+      objectKey, expiresAt, maxBytes
+    };
+  }
+
+  async confirmPodcastMediaUpload(input: {
+    userId: string; organizationId: string; podcastId: string; objectKey: string;
+    durationSeconds?: number; width?: number; height?: number;
+  }) {
+    const upload = await this.db.podcastMediaUpload.findFirst({
+      where: { userId: input.userId, podcastId: input.podcastId, objectKey: input.objectKey, usedAt: null, expiresAt: { gt: new Date() } }
+    });
+    if (!upload) throw new NotFoundException('Upload session not found or expired');
+    const membership = await this.db.creatorMembership.findUnique({
+      where: { organizationId_userId: { organizationId: input.organizationId, userId: input.userId } },
+      include: { role: { include: { permissions: { include: { permission: true } } } } }
+    });
+    if (!membership?.role.permissions.some((item) => item.permission.key === 'podcast.update')) throw new ForbiddenException('Podcast update permission is required');
+    const podcast = await this.db.podcast.findFirst({ where: { id: input.podcastId, organizationId: input.organizationId, deletedAt: null }, select: { id: true, slug: true } });
+    if (!podcast) throw new NotFoundException('Podcast not found');
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      response = await fetch(this.sign('HEAD', upload.objectKey, 60), { method: 'HEAD', signal: AbortSignal.timeout(5000), cache: 'no-store' });
+      if (response.ok) break;
+      if (![404, 409, 425].includes(response.status) || attempt === 4) break;
+      await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+    }
+    if (!response?.ok) throw new BadRequestException(`Uploaded media is not visible in object storage (HTTP ${response?.status ?? 'no response'})`);
+    const actualType = response.headers.get('content-type')?.split(';')[0]?.trim();
+    const actualSize = Number(response.headers.get('content-length'));
+    if (actualType !== upload.contentType || !Number.isSafeInteger(actualSize) || BigInt(actualSize) !== upload.expectedSize) {
+      await fetch(this.sign('DELETE', upload.objectKey, 60)).catch(() => undefined);
+      throw new BadRequestException('Uploaded media metadata does not match the approved upload');
+    }
+    if (upload.kind === 'podcast-cover' || upload.kind === 'episode-cover') {
+      if (input.width !== undefined && input.height !== undefined && (input.width < 300 || input.height < 300)) {
+        throw new BadRequestException('Cover artwork must be at least 300 x 300 pixels');
+      }
+    }
+    await this.db.$transaction(async (tx) => {
+      if (upload.kind === 'podcast-cover') {
+        await tx.podcast.update({ where: { id: podcast.id }, data: { coverImageUrl: `/api/v1/catalog/podcasts/${podcast.slug}/cover` } });
+      } else if (upload.kind === 'episode-cover') {
+        if (!upload.episodeId) throw new BadRequestException('Episode media is missing its episode ID');
+        await tx.episode.update({ where: { id: upload.episodeId }, data: { imageUrl: `/api/v1/catalog/episodes/${upload.episodeId}/cover` } });
+      } else {
+        if (!upload.episodeId) throw new BadRequestException('Episode media is missing its episode ID');
+        await tx.episode.update({ where: { id: upload.episodeId }, data: {
+          audioUrl: `/api/v1/catalog/episodes/${upload.episodeId}/audio`,
+          audioMimeType: upload.contentType,
+          audioFileSize: upload.expectedSize,
+          ...(input.durationSeconds !== undefined ? { durationSeconds: Math.max(0, Math.floor(input.durationSeconds)) } : {})
+        } });
+      }
+      await tx.podcastMediaUpload.update({ where: { id: upload.id }, data: { usedAt: new Date() } });
+      await tx.auditLog.create({ data: { actorUserId: input.userId, organizationId: input.organizationId, action: `podcast_media.${upload.kind}_uploaded`, targetType: upload.kind.startsWith('episode') ? 'episode' : 'podcast', targetId: upload.episodeId ?? podcast.id } });
+    });
+    return {
+      uploaded: true,
+      kind: upload.kind,
+      objectKey: upload.objectKey,
+      contentType: upload.contentType,
+      size: actualSize,
+      publicUrl: upload.kind === 'podcast-cover'
+        ? `/api/v1/catalog/podcasts/${podcast.slug}/cover`
+        : upload.kind === 'episode-cover'
+          ? `/api/v1/catalog/episodes/${upload.episodeId}/cover`
+          : `/api/v1/catalog/episodes/${upload.episodeId}/audio`
+    };
+  }
+
+  async readObject(objectKey: string, range?: string) {
+    const response = await fetch(this.sign('GET', objectKey, 300), {
+      method: 'GET',
+      ...(range ? { headers: { Range: range } } : {}),
+      signal: AbortSignal.timeout(15000),
+      cache: 'no-store'
+    });
+    if (!response.ok && response.status !== 206) return null;
+    return {
+      status: response.status,
+      body: Buffer.from(await response.arrayBuffer()),
+      contentType: response.headers.get('content-type')?.split(';')[0]?.trim() ?? 'application/octet-stream',
+      contentLength: response.headers.get('content-length'),
+      acceptRanges: response.headers.get('accept-ranges'),
+      contentRange: response.headers.get('content-range')
+    };
+  }
+
+  async removePodcastMedia(input: {
+    userId:string; organizationId:string; podcastId:string; episodeId?:string;
+    kind:'podcast-cover'|'episode-cover'|'episode-audio';
+  }) {
+    const membership = await this.db.creatorMembership.findUnique({
+      where:{organizationId_userId:{organizationId:input.organizationId,userId:input.userId}},
+      include:{role:{include:{permissions:{include:{permission:true}}}}}
+    });
+    if (!membership?.role.permissions.some((item) => item.permission.key === 'podcast.update')) {
+      throw new ForbiddenException('Podcast update permission is required');
+    }
+    const podcast = await this.db.podcast.findFirst({
+      where:{id:input.podcastId,organizationId:input.organizationId,deletedAt:null},
+      select:{id:true,coverImageUrl:true}
+    });
+    if (!podcast) throw new NotFoundException('Podcast not found');
+    const upload = await this.db.podcastMediaUpload.findFirst({
+      where:{
+        podcastId:podcast.id,kind:input.kind,usedAt:{not:null},
+        ...(input.episodeId ? {episodeId:input.episodeId} : {})
+      },
+      orderBy:{usedAt:'desc'},select:{objectKey:true,episodeId:true}
+    });
+    await this.db.$transaction(async (tx) => {
+      if (input.kind === 'podcast-cover') {
+        await tx.podcast.update({where:{id:podcast.id},data:{coverImageUrl:null}});
+      } else if (input.kind === 'episode-cover' && input.episodeId) {
+        await tx.episode.update({where:{id:input.episodeId},data:{imageUrl:null}});
+      } else if (input.kind === 'episode-audio' && input.episodeId) {
+        await tx.episode.update({where:{id:input.episodeId},data:{audioUrl:null,audioMimeType:null,audioFileSize:null,durationSeconds:null}});
+      }
+      if (upload) await tx.podcastMediaUpload.deleteMany({where:{objectKey:upload.objectKey}});
+    });
+    if (upload) await fetch(this.sign('DELETE',upload.objectKey,60)).catch(() => undefined);
+    return {removed:true};
   }
 }

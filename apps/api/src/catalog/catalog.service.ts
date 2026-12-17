@@ -75,6 +75,7 @@ export class CatalogService {
       this.prisma.episode.findMany({
         where: {
           status: 'PUBLISHED',
+          publishedAt: { lte: new Date() },
           podcast: { is: { ...publicPodcastWhere, deletedAt: null } },
           AND: terms.map((term) => ({ OR: [
             { title: { contains: term, mode: 'insensitive' as const } },
@@ -149,13 +150,14 @@ export class CatalogService {
   }
 
   async getPodcast(slug: string) {
+    await this.promoteScheduledEpisodes();
     const podcast = await this.prisma.podcast.findFirst({
       where: { ...publicPodcastWhere, slug },
-      select: { id:true,title:true,slug:true,description:true,language:true,author:true,websiteUrl:true,coverImageUrl:true,isExplicit:true,isFeatured:true,totalEpisodes:true,publishedAt:true,
+      select: { id:true,title:true,subtitle:true,slug:true,description:true,shortDescription:true,language:true,author:true,publisherName:true,contactEmail:true,copyrightNotice:true,websiteUrl:true,coverImageUrl:true,isExplicit:true,isFeatured:true,totalEpisodes:true,publishedAt:true,
         categories: { select: { category: { select: { name:true,slug:true } } } },
         creator: { select: { status:true, profile: { select: { displayName:true,handle:true,visibility:true } } } },
-        episodes: { where: { status:'PUBLISHED' }, orderBy: [{publishedAt:{sort:'desc',nulls:'last'}},{createdAt:'desc'}], take:100,
-          select: { id:true,title:true,slug:true,description:true,audioUrl:true,audioMimeType:true,durationSeconds:true,imageUrl:true,episodeNumber:true,seasonNumber:true,isExplicit:true,publishedAt:true } } }
+        episodes: { where: { status:'PUBLISHED', publishedAt:{lte:new Date()} }, orderBy: [{publishedAt:{sort:'desc',nulls:'last'}},{createdAt:'desc'}], take:100,
+          select: { id:true,title:true,subtitle:true,slug:true,description:true,audioUrl:true,audioMimeType:true,audioFileSize:true,durationSeconds:true,imageUrl:true,episodeNumber:true,seasonNumber:true,episodeType:true,isExplicit:true,publishedAt:true } } }
     });
     if (!podcast) throw new NotFoundException('Podcast not found');
     const creatorProfile = podcast.creator?.profile;
@@ -172,7 +174,7 @@ export class CatalogService {
     const q = query.trim().slice(0,100);
     if (q.length < 2) return { items: [] };
     const items = await this.prisma.episode.findMany({
-      where: { status: 'PUBLISHED', podcast: { is: publicPodcastWhere }, OR: [
+      where: { status: 'PUBLISHED', publishedAt:{lte:new Date()}, podcast: { is: publicPodcastWhere }, OR: [
         { title: { contains: q, mode: 'insensitive' } },
         { description: { contains: q, mode: 'insensitive' } },
         { podcast: { is: { title: { contains: q, mode: 'insensitive' } } } },
@@ -200,10 +202,11 @@ export class CatalogService {
   }
 
   async getEpisode(id: string) {
+    await this.promoteScheduledEpisodes(id);
     const episode = await this.prisma.episode.findFirst({
-      where: { id, status:'PUBLISHED', podcast: { is: publicPodcastWhere } },
-      select: { id:true,title:true,slug:true,description:true,audioUrl:true,audioMimeType:true,durationSeconds:true,imageUrl:true,
-        episodeNumber:true,seasonNumber:true,isExplicit:true,publishedAt:true,
+      where: { id, status:'PUBLISHED', publishedAt:{lte:new Date()}, podcast: { is: publicPodcastWhere } },
+      select: { id:true,title:true,subtitle:true,slug:true,description:true,author:true,websiteUrl:true,audioUrl:true,audioMimeType:true,audioFileSize:true,durationSeconds:true,imageUrl:true,
+        episodeNumber:true,seasonNumber:true,episodeType:true,isExplicit:true,publishedAt:true,
         podcast:{select:{title:true,slug:true,coverImageUrl:true,author:true}} }
     });
     if (!episode) throw new NotFoundException('Episode not found');
@@ -214,7 +217,7 @@ export class CatalogService {
   async latestEpisodes(page = 1, limit = 20) {
     const safePage = Math.max(1, Math.min(100000, page));
     const safeLimit = Math.max(1, Math.min(50, limit));
-    const where = { status: 'PUBLISHED' as const, podcast: { is: publicPodcastWhere } };
+    const where = { status: 'PUBLISHED' as const, publishedAt:{lte:new Date()}, podcast: { is: publicPodcastWhere } };
     const [items, total] = await this.prisma.$transaction([
       this.prisma.episode.findMany({ where, skip:(safePage-1)*safeLimit, take:safeLimit, orderBy:[{publishedAt:{sort:'desc',nulls:'last'}},{createdAt:'desc'}],
         select:{id:true,title:true,slug:true,description:true,durationSeconds:true,imageUrl:true,publishedAt:true,podcast:{select:{title:true,slug:true,coverImageUrl:true,author:true}}} }),
@@ -263,7 +266,7 @@ export class CatalogService {
     return this.prisma.podcast.findMany({
       where: { organizationId, deletedAt: null },
       orderBy: [{ updatedAt: 'desc' }],
-      select: { id:true,title:true,slug:true,description:true,language:true,author:true,coverImageUrl:true,status:true,visibility:true,totalEpisodes:true,publishedAt:true,createdAt:true,updatedAt:true,
+      select: { id:true,title:true,subtitle:true,slug:true,description:true,shortDescription:true,language:true,author:true,publisherName:true,contactEmail:true,copyrightNotice:true,websiteUrl:true,coverImageUrl:true,status:true,visibility:true,totalEpisodes:true,publishedAt:true,createdAt:true,updatedAt:true,
         _count: { select: { episodes: true } } }
     });
   }
@@ -272,7 +275,7 @@ export class CatalogService {
     return this.prisma.episode.findMany({
       where: { podcast: { is: { organizationId, deletedAt: null } }, ...(podcastId ? { podcastId } : {}) },
       orderBy: [{ updatedAt: 'desc' }], take: 200,
-      select: { id:true,podcastId:true,title:true,slug:true,description:true,audioUrl:true,audioMimeType:true,durationSeconds:true,imageUrl:true,status:true,publishedAt:true,createdAt:true,updatedAt:true,
+      select: { id:true,podcastId:true,title:true,subtitle:true,slug:true,description:true,author:true,websiteUrl:true,episodeType:true,episodeNumber:true,seasonNumber:true,audioUrl:true,audioMimeType:true,audioFileSize:true,durationSeconds:true,imageUrl:true,status:true,publishedAt:true,scheduledAt:true,isExplicit:true,createdAt:true,updatedAt:true,
         podcast: { select: { title:true,slug:true } } }
     });
   }
@@ -319,24 +322,226 @@ export class CatalogService {
 
   async updateEpisode(organizationId: string, episodeId: string, input: Partial<CreateEpisodeDto>) {
     return this.prisma.$transaction(async (tx) => {
-      const current = await tx.episode.findFirst({ where:{id:episodeId,podcast:{is:{organizationId,deletedAt:null}}}, select:{id:true,podcastId:true,status:true,audioUrl:true} });
+      const current = await tx.episode.findFirst({ where:{id:episodeId,podcast:{is:{organizationId,deletedAt:null}}}, select:{id:true,podcastId:true,status:true,audioUrl:true,scheduledAt:true} });
       if (!current) throw new NotFoundException('Episode not found');
       const nextAudioUrl = input.audioUrl !== undefined ? input.audioUrl : current.audioUrl;
       const nextStatus = input.status ?? current.status;
-      if (nextStatus === 'PUBLISHED' && !nextAudioUrl) throw new BadRequestException('An audio URL is required before publishing an episode');
+      if (['PUBLISHED','SCHEDULED'].includes(nextStatus) && !nextAudioUrl) throw new BadRequestException('An audio URL is required before publishing or scheduling an episode');
+      if (nextStatus === 'SCHEDULED' && !input.scheduledAt && !current.scheduledAt) throw new BadRequestException('A publication date is required when scheduling an episode');
+      const scheduledAt = input.scheduledAt ? new Date(input.scheduledAt) : undefined;
+      if (scheduledAt && Number.isNaN(scheduledAt.getTime())) throw new BadRequestException('Invalid scheduled publication date');
+      if (scheduledAt && scheduledAt <= new Date()) throw new BadRequestException('Scheduled publication date must be in the future');
       const updated = await tx.episode.update({ where:{id:episodeId}, data:{
         ...(input.title !== undefined ? {title:input.title.trim()} : {}),
+        ...(input.subtitle !== undefined ? {subtitle:input.subtitle.trim() || null} : {}),
         ...(input.description !== undefined ? {description:input.description} : {}),
+        ...(input.author !== undefined ? {author:input.author.trim() || null} : {}),
+        ...(input.websiteUrl !== undefined ? {websiteUrl:input.websiteUrl} : {}),
+        ...(input.episodeType !== undefined ? {episodeType:input.episodeType} : {}),
+        ...(input.episodeNumber !== undefined ? {episodeNumber:input.episodeNumber} : {}),
+        ...(input.seasonNumber !== undefined ? {seasonNumber:input.seasonNumber} : {}),
         ...(input.audioUrl !== undefined ? {audioUrl:input.audioUrl} : {}),
         ...(input.audioMimeType !== undefined ? {audioMimeType:input.audioMimeType} : {}),
+        ...(input.audioFileSize !== undefined ? {audioFileSize:BigInt(input.audioFileSize)} : {}),
+        ...(input.durationSeconds !== undefined ? {durationSeconds:input.durationSeconds} : {}),
         ...(input.imageUrl !== undefined ? {imageUrl:input.imageUrl} : {}),
         ...(input.isExplicit !== undefined ? {isExplicit:input.isExplicit} : {}),
-        ...(input.status !== undefined ? {status:input.status, publishedAt:input.status === 'PUBLISHED' ? new Date() : null} : {})
+        ...(input.status !== undefined ? {
+          status:input.status,
+          publishedAt:input.status === 'PUBLISHED' ? new Date() : null,
+          scheduledAt:input.status === 'SCHEDULED' && scheduledAt ? scheduledAt : null
+        } : {})
       }, select:{id:true,title:true,slug:true,status:true,publishedAt:true,updatedAt:true} });
       if (current.status !== 'PUBLISHED' && nextStatus === 'PUBLISHED') { await tx.podcast.update({where:{id:current.podcastId},data:{totalEpisodes:{increment:1}}}); await this.notifyCreatorFollowers(tx, current.podcastId, episodeId); }
       if (current.status === 'PUBLISHED' && nextStatus !== 'PUBLISHED') await tx.podcast.update({where:{id:current.podcastId},data:{totalEpisodes:{decrement:1}}});
       return updated;
     });
+  }
+
+  async findPodcastCoverObject(slug: string) {
+    const podcast = await this.prisma.podcast.findFirst({
+      where: { ...publicPodcastWhere, slug },
+      select: { id:true }
+    });
+    if (!podcast) return null;
+    const upload = await this.prisma.podcastMediaUpload.findFirst({
+      where: { podcastId:podcast.id, kind:'podcast-cover', usedAt:{not:null} },
+      orderBy:{usedAt:'desc'}, select:{objectKey:true}
+    });
+    return upload?.objectKey ?? null;
+  }
+
+  async findEpisodeCoverObject(id: string) {
+    const episode = await this.prisma.episode.findFirst({
+      where:{id,status:'PUBLISHED',publishedAt:{lte:new Date()},podcast:{is:publicPodcastWhere}},
+      select:{id:true}
+    });
+    if (!episode) return null;
+    const upload = await this.prisma.podcastMediaUpload.findFirst({
+      where:{episodeId:episode.id,kind:'episode-cover',usedAt:{not:null}},
+      orderBy:{usedAt:'desc'},select:{objectKey:true}
+    });
+    return upload?.objectKey ?? null;
+  }
+
+  async findEpisodeAudioObject(id: string) {
+    const episode = await this.prisma.episode.findFirst({
+      where:{id,status:'PUBLISHED',publishedAt:{lte:new Date()},podcast:{is:publicPodcastWhere}},
+      select:{id:true,audioUrl:true}
+    });
+    if (!episode) return null;
+    const upload = await this.prisma.podcastMediaUpload.findFirst({
+      where:{episodeId:episode.id,kind:'episode-audio',usedAt:{not:null}},
+      orderBy:{usedAt:'desc'},select:{objectKey:true}
+    });
+    return upload?.objectKey ?? null;
+  }
+
+  private async promoteScheduledEpisodes(episodeId?: string) {
+    const due = await this.prisma.episode.findMany({
+      where:{
+        status:'SCHEDULED',
+        scheduledAt:{lte:new Date()},
+        ...(episodeId ? {id:episodeId} : {})
+      },
+      select:{id:true,podcastId:true}
+    });
+    if (!due.length) return;
+    await this.prisma.$transaction(async (tx) => {
+      for (const episode of due) {
+        await tx.episode.update({
+          where:{id:episode.id},
+          data:{status:'PUBLISHED',publishedAt:new Date(),scheduledAt:null}
+        });
+      }
+      const counts = new Map<string, number>();
+      for (const episode of due) counts.set(episode.podcastId,(counts.get(episode.podcastId) ?? 0)+1);
+      for (const [podcastId, increment] of counts) {
+        await tx.podcast.update({where:{id:podcastId},data:{totalEpisodes:{increment}}});
+      }
+    });
+  }
+
+  private absolutePublicUrl(url: string | null | undefined) {
+    if (!url) return null;
+    if (/^https?:\/\//i.test(url)) return url;
+    const base = (process.env.PUBLIC_API_BASE_URL || process.env.API_BASE_URL || 'http://localhost:4000/api/v1').replace(/\/$/, '');
+    try {
+      if (url.startsWith('/')) {
+        const parsedBase = new URL(base);
+        return new URL(url, parsedBase.origin).toString();
+      }
+      return new URL(`/${url}`, `${base}/`).toString();
+    } catch { return null; }
+  }
+
+  private xmlText(value: string | null | undefined) {
+    return (value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
+  }
+
+  async generateRssFeed(slug: string) {
+    await this.promoteScheduledEpisodes();
+    const podcast = await this.prisma.podcast.findFirst({
+      where:{...publicPodcastWhere,slug},
+      select:{
+        id:true,title:true,subtitle:true,slug:true,description:true,shortDescription:true,language:true,author:true,publisherName:true,
+        contactEmail:true,copyrightNotice:true,websiteUrl:true,coverImageUrl:true,isExplicit:true,publishedAt:true,updatedAt:true,guid:true,
+        categories:{select:{category:{select:{name:true}}}},
+        episodes:{where:{status:'PUBLISHED',publishedAt:{lte:new Date()}},orderBy:[{publishedAt:'desc'}],take:500,
+          select:{id:true,guid:true,title:true,subtitle:true,description:true,author:true,websiteUrl:true,episodeType:true,
+            episodeNumber:true,seasonNumber:true,audioUrl:true,audioMimeType:true,audioFileSize:true,durationSeconds:true,imageUrl:true,
+            isExplicit:true,publishedAt:true,updatedAt:true}}
+      }
+    });
+    if (!podcast) throw new NotFoundException('Podcast feed not found');
+    const now = new Date();
+    const lastBuild = podcast.updatedAt > now ? now : podcast.updatedAt;
+    const pubDate = podcast.publishedAt ?? podcast.updatedAt;
+    const link = this.absolutePublicUrl(`/podcasts/${encodeURIComponent(podcast.slug)}`)?.replace(/\/api\/v1\//,'/') ?? '';
+    const publicBase = (process.env.PUBLIC_API_BASE_URL || process.env.API_BASE_URL || 'http://localhost:4000/api/v1').replace(/\/$/, '');
+    const podcastImage = this.absolutePublicUrl(podcast.coverImageUrl) ?? (podcast.coverImageUrl?.startsWith('/') ? `${publicBase}${podcast.coverImageUrl}` : null);
+    const feedUrl = `${publicBase}/feeds/${encodeURIComponent(podcast.slug)}.xml`;
+    const category = podcast.categories[0]?.category.name;
+    const escape = (value:string|null|undefined) => this.xmlText(value);
+    const rss = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:podcast="https://podcastindex.org/namespace/1.0">',
+      '  <channel>',
+      `    <title>${escape(podcast.title)}</title>`,
+      `    <link>${escape(link)}</link>`,
+      `    <description>${escape(podcast.description ?? podcast.shortDescription ?? podcast.title)}</description>`,
+      `    <language>${escape(podcast.language)}</language>`,
+      podcast.copyrightNotice ? `    <copyright>${escape(podcast.copyrightNotice)}</copyright>` : '',
+      podcast.contactEmail ? `    <managingEditor>${escape(podcast.contactEmail)}</managingEditor>` : '',
+      podcast.contactEmail ? `    <webMaster>${escape(podcast.contactEmail)}</webMaster>` : '',
+      `    <pubDate>${pubDate.toUTCString()}</pubDate>`,
+      `    <lastBuildDate>${lastBuild.toUTCString()}</lastBuildDate>`,
+      '    <generator>Castaminofen Podcast Publisher</generator>',
+      podcastImage ? `    <image><url>${escape(podcastImage)}</url><title>${escape(podcast.title)}</title><link>${escape(link)}</link></image>` : '',
+      `    <itunes:author>${escape(podcast.author ?? podcast.publisherName ?? '')}</itunes:author>`,
+      `    <itunes:summary>${escape(podcast.shortDescription ?? podcast.description ?? podcast.title)}</itunes:summary>`,
+      (podcast.publisherName || podcast.contactEmail) ? `    <itunes:owner>${podcast.publisherName ? `<itunes:name>${escape(podcast.publisherName)}</itunes:name>` : ''}${podcast.contactEmail ? `<itunes:email>${escape(podcast.contactEmail)}</itunes:email>` : ''}</itunes:owner>` : '',
+      podcastImage ? `    <itunes:image href="${escape(podcastImage)}"/>` : '',
+      category ? `    <itunes:category text="${escape(category)}"/>` : '',
+      `    <itunes:explicit>${podcast.isExplicit ? 'true' : 'false'}</itunes:explicit>`,
+      '    <itunes:type>episodic</itunes:type>',
+      `    <podcast:guid>${escape(podcast.guid ?? `urn:castaminofen:podcast:${podcast.id}`)}</podcast:guid>`,
+      `    <atom:link xmlns:atom="http://www.w3.org/2005/Atom" href="${escape(feedUrl)}" rel="self" type="application/rss+xml"/>`
+    ];
+    for (const episode of podcast.episodes) {
+      if (!episode.audioUrl) continue;
+      const audioUrl = this.absolutePublicUrl(episode.audioUrl);
+      if (!audioUrl) continue;
+      const episodeImage = this.absolutePublicUrl(episode.imageUrl);
+      const itemDescription = escape(episode.description ?? episode.subtitle ?? episode.title);
+      const itemContent = escape(episode.description ?? '');
+      rss.push(
+        '    <item>',
+        `      <title>${escape(episode.title)}</title>`,
+        `      <description>${itemDescription}</description>`,
+        `      <guid isPermaLink="false">${escape(episode.guid)}</guid>`,
+        `      <pubDate>${(episode.publishedAt ?? now).toUTCString()}</pubDate>`,
+        `      <enclosure url="${escape(audioUrl)}" type="${escape(episode.audioMimeType ?? 'application/octet-stream')}" length="${episode.audioFileSize?.toString() ?? '0'}"/>`,
+        `      <itunes:author>${escape(episode.author ?? podcast.author ?? '')}</itunes:author>`,
+        episode.durationSeconds !== null ? `      <itunes:duration>${episode.durationSeconds}</itunes:duration>` : '',
+        episode.episodeNumber !== null ? `      <itunes:episode>${episode.episodeNumber}</itunes:episode>` : '',
+        episode.seasonNumber !== null ? `      <itunes:season>${episode.seasonNumber}</itunes:season>` : '',
+        `      <itunes:episodeType>${escape((episode.episodeType || 'FULL').toLowerCase())}</itunes:episodeType>`,
+        `      <itunes:explicit>${episode.isExplicit ? 'true' : 'false'}</itunes:explicit>`,
+        episodeImage ? `      <itunes:image href="${escape(episodeImage)}"/>` : '',
+        episode.description ? `      <content:encoded><![CDATA[${episode.description.replace(/]]>/g,']]]]><![CDATA[>')}]]></content:encoded>` : '',
+        episode.websiteUrl ? `      <link>${escape(episode.websiteUrl)}</link>` : '',
+        '    </item>'
+      );
+    }
+    rss.push('  </channel>','</rss');
+    return { xml:rss.filter(Boolean).join('\n'), lastBuildDate:lastBuild.toUTCString(), podcastId:podcast.id };
+  }
+
+  async validateRssFeed(organizationId: string, podcastId: string) {
+    const podcast = await this.prisma.podcast.findFirst({
+      where:{id:podcastId,organizationId,deletedAt:null},
+      select:{slug:true,status:true,visibility:true,title:true,coverImageUrl:true,episodes:{where:{status:'PUBLISHED',publishedAt:{lte:new Date()}},select:{id:true,audioUrl:true,audioMimeType:true,audioFileSize:true,guid:true,title:true}}}
+    });
+    if (!podcast) throw new NotFoundException('Podcast not found');
+    const errors:string[] = [];
+    if (podcast.status !== 'PUBLISHED') errors.push('Podcast is not published');
+    if (podcast.visibility !== 'PUBLIC') errors.push('Podcast is not public');
+    if (!podcast.title.trim()) errors.push('Podcast title is missing');
+    if (!podcast.coverImageUrl) errors.push('Podcast artwork is missing');
+    for (const episode of podcast.episodes) {
+      if (!episode.audioUrl) errors.push(`Episode "${episode.title}" has no audio`);
+      if (!episode.audioMimeType) errors.push(`Episode "${episode.title}" has no audio MIME type`);
+      if (!episode.audioFileSize) errors.push(`Episode "${episode.title}" has no exact audio file size`);
+      if (!episode.guid) errors.push(`Episode "${episode.title}" has no stable GUID`);
+    }
+    return {
+      valid:errors.length === 0,
+      rssUrl:`/api/v1/feeds/${podcast.slug}.xml`,
+      publishedEpisodeCount:podcast.episodes.length,
+      lastValidatedAt:new Date(),
+      errors
+    };
   }
 
   async deleteEpisode(organizationId: string, episodeId: string) {
@@ -356,15 +561,27 @@ export class CatalogService {
       const duplicate = await tx.episode.findUnique({ where:{podcastId_slug:{podcastId,slug:input.slug}}, select:{id:true} });
       if (duplicate) throw new ConflictException('Episode slug already exists in this podcast');
       const status = input.status ?? 'DRAFT';
-      if (status === 'PUBLISHED' && !input.audioUrl) throw new BadRequestException('An audio URL is required before publishing an episode');
+      if (['PUBLISHED','SCHEDULED'].includes(status) && !input.audioUrl) throw new BadRequestException('An audio URL is required before publishing or scheduling an episode');
+      const scheduledAt = input.scheduledAt ? new Date(input.scheduledAt) : null;
+      if (scheduledAt && Number.isNaN(scheduledAt.getTime())) throw new BadRequestException('Invalid scheduled publication date');
+      if (status === 'SCHEDULED' && (!scheduledAt || scheduledAt <= new Date())) throw new BadRequestException('A future scheduled publication date is required');
       const created = await tx.episode.create({ data:{
         podcastId, guid:`urn:castaminofen:creator:${podcastId}:${input.slug}`, title:input.title.trim(), slug:input.slug,
+        ...(input.subtitle !== undefined ? {subtitle:input.subtitle.trim() || null} : {}),
         ...(input.description !== undefined ? {description:input.description} : {}),
+        ...(input.author !== undefined ? {author:input.author.trim() || null} : {}),
+        ...(input.websiteUrl !== undefined ? {websiteUrl:input.websiteUrl} : {}),
+        ...(input.episodeType !== undefined ? {episodeType:input.episodeType} : {}),
+        ...(input.episodeNumber !== undefined ? {episodeNumber:input.episodeNumber} : {}),
+        ...(input.seasonNumber !== undefined ? {seasonNumber:input.seasonNumber} : {}),
         ...(input.audioUrl !== undefined ? {audioUrl:input.audioUrl} : {}),
         ...(input.audioMimeType !== undefined ? {audioMimeType:input.audioMimeType} : {}),
+        ...(input.audioFileSize !== undefined ? {audioFileSize:BigInt(input.audioFileSize)} : {}),
+        ...(input.durationSeconds !== undefined ? {durationSeconds:input.durationSeconds} : {}),
         ...(input.imageUrl !== undefined ? {imageUrl:input.imageUrl} : {}),
         isExplicit:input.isExplicit ?? false, status,
-        ...(status === 'PUBLISHED' ? {publishedAt:new Date()} : {})
+        ...(status === 'PUBLISHED' ? {publishedAt:new Date()} : {}),
+        ...(status === 'SCHEDULED' ? {scheduledAt} : {})
       }, select:{id:true,title:true,slug:true,status:true,createdAt:true} });
       if (created.status === 'PUBLISHED') {
         await tx.podcast.update({where:{id:podcastId},data:{totalEpisodes:{increment:1}}});
@@ -384,9 +601,14 @@ export class CatalogService {
     if (existing) throw new ConflictException('Podcast slug already exists');
     return this.prisma.podcast.create({ data: {
       organizationId, createdByUserId:userId, title:input.title.trim(), slug:input.slug,
+      ...(input.subtitle !== undefined ? {subtitle:input.subtitle.trim() || null} : {}),
       ...(input.description !== undefined ? {description:input.description} : {}),
+      ...(input.shortDescription !== undefined ? {shortDescription:input.shortDescription.trim() || null} : {}),
       language:input.language ?? 'fa',
       ...(input.author !== undefined ? {author:input.author} : {}),
+      ...(input.publisherName !== undefined ? {publisherName:input.publisherName.trim() || null} : {}),
+      ...(input.contactEmail !== undefined ? {contactEmail:input.contactEmail.trim() || null} : {}),
+      ...(input.copyrightNotice !== undefined ? {copyrightNotice:input.copyrightNotice.trim() || null} : {}),
       ...(input.websiteUrl !== undefined ? {websiteUrl:input.websiteUrl} : {}),
       ...(input.coverImageUrl !== undefined ? {coverImageUrl:input.coverImageUrl} : {}),
       isExplicit:input.isExplicit ?? false
@@ -398,9 +620,14 @@ export class CatalogService {
     if (!existing) throw new NotFoundException('Podcast not found');
     return this.prisma.podcast.update({ where:{id:podcastId}, data:{
       ...(input.title !== undefined ? {title:input.title.trim()} : {}),
+      ...(input.subtitle !== undefined ? {subtitle:input.subtitle.trim() || null} : {}),
       ...(input.description !== undefined ? {description:input.description} : {}),
+      ...(input.shortDescription !== undefined ? {shortDescription:input.shortDescription.trim() || null} : {}),
       ...(input.language !== undefined ? {language:input.language} : {}),
       ...(input.author !== undefined ? {author:input.author} : {}),
+      ...(input.publisherName !== undefined ? {publisherName:input.publisherName.trim() || null} : {}),
+      ...(input.contactEmail !== undefined ? {contactEmail:input.contactEmail.trim() || null} : {}),
+      ...(input.copyrightNotice !== undefined ? {copyrightNotice:input.copyrightNotice.trim() || null} : {}),
       ...(input.websiteUrl !== undefined ? {websiteUrl:input.websiteUrl} : {}),
       ...(input.coverImageUrl !== undefined ? {coverImageUrl:input.coverImageUrl} : {}),
       ...(input.isExplicit !== undefined ? {isExplicit:input.isExplicit} : {}),

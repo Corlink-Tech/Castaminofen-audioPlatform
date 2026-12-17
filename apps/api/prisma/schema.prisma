@@ -46,6 +46,8 @@ enum ContentVisibility {
 enum EpisodeStatus {
   DRAFT
   PUBLISHED
+  SCHEDULED
+  ARCHIVED
   PROCESSING
   FAILED
 }
@@ -417,9 +419,15 @@ model Podcast {
   createdByUserId   String?
   title             String             @db.VarChar(180)
   slug              String             @unique @db.VarChar(200)
+  subtitle          String?            @db.VarChar(300)
   description       String?            @db.Text
+  shortDescription  String?            @db.VarChar(500)
   language          String             @default("fa") @db.VarChar(12)
   author            String?            @db.VarChar(180)
+  publisherName     String?            @db.VarChar(180)
+  contactEmail      String?            @db.VarChar(320)
+  copyrightNotice   String?            @db.VarChar(500)
+  guid              String?            @unique @db.VarChar(2048)
   websiteUrl        String?            @db.VarChar(2048)
   coverImageUrl     String?            @db.VarChar(2048)
   status            PodcastStatus      @default(DRAFT)
@@ -436,6 +444,7 @@ model Podcast {
   episodes          Episode[]
   communityGroups   CommunityGroup[]
   feeds             PodcastFeed[]
+  mediaUploads      PodcastMediaUpload[]
   categories        PodcastCategory[]
   tags              PodcastTag[]
   subscriptions     PodcastSubscription[]
@@ -454,8 +463,12 @@ model Episode {
   podcastId         String
   guid              String         @db.VarChar(2048)
   title             String         @db.VarChar(300)
+  subtitle          String?        @db.VarChar(300)
   slug              String         @db.VarChar(320)
   description       String?        @db.Text
+  author            String?        @db.VarChar(180)
+  websiteUrl        String?        @db.VarChar(2048)
+  episodeType       String         @default("FULL") @db.VarChar(20)
   audioUrl          String?        @db.VarChar(2048)
   audioMimeType     String?        @db.VarChar(160)
   audioFileSize     BigInt?
@@ -471,6 +484,7 @@ model Episode {
   isExplicit        Boolean        @default(false)
   status            EpisodeStatus  @default(PUBLISHED)
   publishedAt       DateTime?      @db.Timestamptz(3)
+  scheduledAt       DateTime?      @db.Timestamptz(3)
   sourceUpdatedAt   DateTime?      @db.Timestamptz(3)
   createdAt         DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime       @updatedAt @db.Timestamptz(3)
@@ -1184,4 +1198,23 @@ model AvatarUpload {
   user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   @@index([userId, expiresAt, usedAt])
   @@map("avatar_uploads")
+}
+
+model PodcastMediaUpload {
+  id           String   @id @default(cuid())
+  podcastId    String
+  episodeId    String?
+  userId       String
+  kind         String   @db.VarChar(20)
+  objectKey    String   @unique @db.VarChar(512)
+  contentType  String   @db.VarChar(160)
+  expectedSize BigInt
+  expiresAt    DateTime @db.Timestamptz(3)
+  usedAt       DateTime?
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  podcast      Podcast  @relation(fields: [podcastId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt, usedAt])
+  @@index([podcastId, kind, episodeId])
+  @@map("podcast_media_uploads")
 }

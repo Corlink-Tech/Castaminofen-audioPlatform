@@ -894,3 +894,8 @@ html[dir=rtl] .discovery-new-ticker__track{animation-name:discoveryTickerRtl}
 .studio-chips button{min-height:42px;padding:.4rem .9rem;border:1px solid var(--border);border-radius:999px;background:transparent;color:var(--text-primary);font:inherit;font-size:.85rem;cursor:pointer}
 .studio-chips button.is-on{background:var(--color-primary);border-color:var(--color-primary);color:#fff}
 .studio-form button,.studio-row button{min-height:44px}
+.studio-cover-preview{width:180px;aspect-ratio:1;object-fit:cover;border:1px solid var(--border);border-radius:12px}
+.studio-grid-two{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.75rem}
+.studio-rss-actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.35rem}
+.studio-rss-actions button,.studio-rss-actions a{min-height:36px!important;padding:.45rem .75rem!important;border:1px solid var(--border);border-radius:8px;background:transparent!important;color:var(--accent)!important;font-size:.78rem!important;text-decoration:none}
+@media(max-width:760px){.studio-grid-two{grid-template-columns:1fr}}

@@ -13,9 +13,9 @@ import { StudioPodcastDialog, type PodcastCreate, type PodcastPatch, type Studio
 type Locale = 'fa' | 'en';
 type Organization = { organization: { id: string; name: string; slug: string }; role: { key: string; name: string } };
 type Podcast = StudioPodcast & { status: 'DRAFT' | 'PUBLISHED' | 'ARCHIVED'; visibility: string; totalEpisodes: number; _count: { episodes: number } };
-type Episode = StudioEpisode & { status: 'DRAFT' | 'PUBLISHED' | 'PROCESSING' | 'FAILED'; durationSeconds: number | null; podcast: { title: string; slug: string } };
+type Episode = StudioEpisode & { status: 'DRAFT' | 'PUBLISHED' | 'SCHEDULED' | 'ARCHIVED' | 'PROCESSING' | 'FAILED'; durationSeconds: number | null; scheduledAt?: string | null; isExplicit?: boolean; podcast: { title: string; slug: string } };
 type Overview = { podcasts: number; publishedPodcasts: number; episodes: number; publishedEpisodes: number; draftEpisodes: number; listeningSeconds30d: number; playbackEvents30d: number; distinctListeners30d: number; topEpisodes: { id: string; title: string; podcastTitle: string; listenedSeconds: number }[]; metricsBasis: string };
-type StatusFilter = 'ALL' | 'DRAFT' | 'PUBLISHED';
+type StatusFilter = 'ALL' | 'DRAFT' | 'PUBLISHED' | 'SCHEDULED' | 'ARCHIVED';
 
 const errorText = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
 
@@ -41,6 +41,7 @@ export function CreatorStudio({ locale }: { locale: Locale }) {
   const [podcastFilter, setPodcastFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [query, setQuery] = useState('');
+  const [rssValidation, setRssValidation] = useState<Record<string, {valid:boolean;rssUrl:string;publishedEpisodeCount:number;errors:string[]}>>({});
   const activeOrganization = useMemo(() => organizations.find((x) => x.organization.id === organizationId), [organizations, organizationId]);
   const canManage = ['OWNER', 'ADMIN', 'EDITOR'].includes(activeOrganization?.role.key ?? '');
 
@@ -137,6 +138,13 @@ export function CreatorStudio({ locale }: { locale: Locale }) {
     }, t('errUpdatePodcast'));
   }
 
+  async function validateFeed(podcastId: string) {
+    await run(async () => {
+      const result = await authenticatedRequest<{valid:boolean;rssUrl:string;publishedEpisodeCount:number;errors:string[]}>(`/organizations/${organizationId}/studio/podcasts/${podcastId}/rss`);
+      setRssValidation((current) => ({...current,[podcastId]:result}));
+    }, t('feedValidationFailed'), { success:t('feedValidationComplete') });
+  }
+
   async function createEpisode(value: EpisodeCreate) {
     const { podcastId, ...body } = value;
     const ok = await run(async () => {
@@ -231,6 +239,14 @@ export function CreatorStudio({ locale }: { locale: Locale }) {
                     <small>{t('episodeCount', { count: podcast._count.episodes })}</small>
                   </div>
                   <Link href={`/${locale}/podcasts/${podcast.slug}`}>{t('openPublicPage')}</Link>
+                  <div className="studio-rss-actions">
+                    <button type="button" disabled={busy} onClick={() => void validateFeed(podcast.id)}>{t('validateRSS')}</button>
+                    <a href={`${(process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api/v1').replace(/\/api\/v1\/?$/, '')}/api/v1/feeds/${podcast.slug}.xml`} target="_blank" rel="noreferrer">{t('openRSS')}</a>
+                    <button type="button" onClick={() => void navigator.clipboard.writeText(`${(process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api/v1').replace(/\/api\/v1\/?$/, '')}/api/v1/feeds/${podcast.slug}.xml`)}>{t('copyRSS')}</button>
+                  </div>
+                  {rssValidation[podcast.id] ? <small className={rssValidation[podcast.id]?.valid ? 'studio-field-hint' : 'studio-field-hint is-error'}>
+                    {rssValidation[podcast.id]?.valid ? t('rssValid', { count:rssValidation[podcast.id]?.publishedEpisodeCount ?? 0 }) : rssValidation[podcast.id]?.errors.join(' · ')}
+                  </small> : null}
                 </div>
                 {canManage && (
                   <div className="studio-row-actions">
@@ -261,7 +277,7 @@ export function CreatorStudio({ locale }: { locale: Locale }) {
               </select>
             </label>
             <div className="studio-chips" role="group" aria-label={t('filterStatus')}>
-              {(['ALL', 'DRAFT', 'PUBLISHED'] as const).map((s) => (
+              {(['ALL', 'DRAFT', 'PUBLISHED', 'SCHEDULED', 'ARCHIVED'] as const).map((s) => (
                 <button key={s} type="button" className={statusFilter === s ? 'is-on' : ''} aria-pressed={statusFilter === s} onClick={() => setStatusFilter(s)}>
                   {s === 'ALL' ? t('filterAll') : statusLabel(s)}
                 </button>
@@ -318,11 +334,11 @@ export function CreatorStudio({ locale }: { locale: Locale }) {
       </section>
 
       <StudioPodcastDialog
-        open={!!podcastDialog} mode={podcastDialog?.mode ?? 'create'} locale={locale} podcast={podcastDialog?.podcast ?? null}
+        open={!!podcastDialog} mode={podcastDialog?.mode ?? 'create'} locale={locale} organizationId={organizationId} podcast={podcastDialog?.podcast ?? null}
         busy={busy} error={dialogError} onClose={() => setPodcastDialog(null)} onCreate={createPodcast} onPatch={patchPodcast}
       />
       <StudioEpisodeDialog
-        open={!!episodeDialog} mode={episodeDialog?.mode ?? 'create'} podcasts={podcasts}
+        open={!!episodeDialog} mode={episodeDialog?.mode ?? 'create'} organizationId={organizationId} podcasts={podcasts}
         defaultPodcastId={podcastFilter !== 'ALL' ? podcastFilter : (podcasts[0]?.id ?? '')} episode={episodeDialog?.episode ?? null}
         busy={busy} error={dialogError} onClose={() => setEpisodeDialog(null)} onCreate={createEpisode} onPatch={patchEpisode}
       />
