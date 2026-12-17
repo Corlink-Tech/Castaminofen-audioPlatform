@@ -8,6 +8,7 @@ import { Pool } from 'pg';
 import feeds from './data/rss-sources.json';
 import { processFeed, type FeedJob } from './rss/feed-processor';
 import { assertWaveformTools, processEpisodeWaveform, waveformJobId } from './audio/waveform-processor';
+import { processScheduledEpisodes } from './scheduled-publishing';
 
 const redisUrl = process.env.REDIS_URL ?? 'redis://localhost:6390';
 const connection = new IORedis(redisUrl, { maxRetriesPerRequest: null });
@@ -16,13 +17,21 @@ const queueName = 'rss-import';
 const queue = new Queue(queueName, { connection });
 const waveformQueueName = 'audio-waveform';
 const waveformQueue = new Queue(waveformQueueName, { connection });
+const scheduledQueueName = 'scheduled-publishing';
+const scheduledQueue = new Queue(scheduledQueueName, { connection });
 let waveformPoll: ReturnType<typeof setInterval> | undefined;
 
 async function main(): Promise<void> {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required by the RSS worker');
   await connection.ping();
   await pool.query('SELECT 1');
-  await assertWaveformTools();
+  let ffmpegRequired = false;
+  try {
+    await assertWaveformTools();
+    ffmpegRequired = true;
+  } catch (error) {
+    process.stderr.write(`${JSON.stringify({service:'worker',component:'waveform',warning:'ffmpeg unavailable; waveform jobs will remain retryable',error:error instanceof Error?error.message:'unknown'})}\n`);
+  }
   const worker = new Worker<FeedJob>(queueName, async job => {
     const result = await processFeed(pool, job.data);
     process.stdout.write(`${JSON.stringify({ service:'rss-worker', jobId:job.id, feed:job.data.canonicalUrl, ...result })}\n`);
@@ -39,6 +48,22 @@ async function main(): Promise<void> {
     }, { connection, concurrency:2, limiter:{ max:4, duration:60_000 } });
   waveformWorker.on('failed', (job,error) => process.stderr.write(`${JSON.stringify({service:'waveform-worker',jobId:job?.id,episodeId:job?.data.episodeId,error:error.message})}\n`));
   waveformWorker.on('error', error => process.stderr.write(`Waveform worker error: ${error.message}\n`));
+
+  const scheduledWorker = new Worker(scheduledQueueName, async job => {
+    const result = await processScheduledEpisodes(pool);
+    if (result.published) process.stdout.write(`${JSON.stringify({service:'scheduled-publishing-worker',jobId:job.id,...result})}\n`);
+    return result;
+  }, { connection, concurrency:1 });
+  scheduledWorker.on('failed', (job,error) => process.stderr.write(`${JSON.stringify({service:'scheduled-publishing-worker',jobId:job?.id,error:error.message})}\n`));
+  scheduledWorker.on('error', error => process.stderr.write(`Scheduled publishing worker error: ${error.message}\n`));
+  await scheduledQueue.add('scheduled-publishing-poll', {}, {
+    jobId:'scheduled-publishing-poll',
+    repeat:{ every:30_000 },
+    attempts:5,
+    backoff:{type:'exponential',delay:30_000},
+    removeOnComplete:100,
+    removeOnFail:1000
+  });
 
   const enqueuePendingWaveforms = async () => {
     const pending = await pool.query<{ id:string; audioUrl:string; durationSeconds:number|null }>(
@@ -71,13 +96,13 @@ async function main(): Promise<void> {
       removeOnComplete:100, removeOnFail:1000
     });
   }
-  process.stdout.write(`${JSON.stringify({service:'worker',redis:'ready',rssFeeds:configured.filter(item=>item.enabled).length,concurrency:3,waveformQueue:'ready',waveformsQueued:initialWaveformCount,waveformConcurrency:2,ffmpegRequired:true})}\n`);
-  const shutdown = async () => { if (waveformPoll) clearInterval(waveformPoll); await Promise.all([worker.close(),waveformWorker.close()]); await Promise.all([queue.close(),waveformQueue.close()]); await pool.end(); await connection.quit(); };
+  process.stdout.write(`${JSON.stringify({service:'worker',redis:'ready',rssFeeds:configured.filter(item=>item.enabled).length,concurrency:3,waveformQueue:'ready',waveformsQueued:initialWaveformCount,waveformConcurrency:2,scheduledPublishingQueue:'ready',scheduledPollSeconds:30,ffmpegRequired})}\n`);
+  const shutdown = async () => { if (waveformPoll) clearInterval(waveformPoll); await Promise.all([worker.close(),waveformWorker.close(),scheduledWorker.close()]); await Promise.all([queue.close(),waveformQueue.close(),scheduledQueue.close()]); await pool.end(); await connection.quit(); };
   process.once('SIGINT', () => void shutdown()); process.once('SIGTERM', () => void shutdown());
 }
 void main().catch(async error => {
   if (waveformPoll) clearInterval(waveformPoll);
   process.stderr.write(`Worker startup failed: ${error instanceof Error ? error.message : 'unknown error'}\n`);
-  await Promise.all([queue.close(),waveformQueue.close()]).catch(()=>undefined); await pool.end().catch(()=>undefined); await connection.quit().catch(()=>undefined);
+  await Promise.all([queue.close(),waveformQueue.close(),scheduledQueue.close()]).catch(()=>undefined); await pool.end().catch(()=>undefined); await connection.quit().catch(()=>undefined);
   process.exitCode=1;
 });

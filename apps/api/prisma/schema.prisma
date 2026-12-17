@@ -1211,6 +1211,11 @@ model PodcastMediaUpload {
   expectedSize BigInt
   expiresAt    DateTime @db.Timestamptz(3)
   usedAt       DateTime?
+  uploadId     String?  @db.VarChar(512)
+  uploadMode   String   @default("SINGLE") @db.VarChar(20)
+  partSize     Int?
+  completedAt  DateTime? @db.Timestamptz(3)
+  abortedAt    DateTime? @db.Timestamptz(3)
   createdAt    DateTime @default(now()) @db.Timestamptz(3)
   podcast      Podcast  @relation(fields: [podcastId], references: [id], onDelete: Cascade)
 

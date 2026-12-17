@@ -78,6 +78,7 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
   const [fieldError, setFieldError] = useState('');
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploading, setUploading] = useState(false);
+  const [multipartSession, setMultipartSession] = useState<{objectKey:string;uploadId:string;sessionKey:string}|null>(null);
   const [uploadedMime, setUploadedMime] = useState('');
   const [uploadedSize, setUploadedSize] = useState<number|undefined>();
   const [uploadedDuration, setUploadedDuration] = useState<number|undefined>();
@@ -141,7 +142,65 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
       let height: number|undefined;
       if (kind === 'episode-audio') durationSeconds = await probeFile(file) ?? undefined;
       if (kind === 'episode-cover') ({ width,height } = await readImageDimensions(file));
-      if (width !== undefined && (width < 300 || (height ?? 0) < 300)) throw new Error(t('coverValidation'));
+      if (width !== undefined && (width < 300 || (height ?? 0) < 300 || width !== height)) throw new Error(t('coverValidation'));
+      if (kind === 'episode-audio' && file.size > 25*1024*1024) {
+        const sessionKey = `castaminofen-multipart:${episode.id}:${file.name}:${file.size}:${file.type}`;
+        let session = JSON.parse(localStorage.getItem(sessionKey) ?? 'null') as {objectKey:string;uploadId:string;partSize:number;parts:Array<{partNumber:number;etag:string}>}|null;
+        if (!session) {
+          session = await authenticatedRequest<{objectKey:string;uploadId:string;partSize:number}>(
+            `/organizations/${organizationId}/podcasts/${podcastId}/media/multipart/initiate`,
+            { method:'POST', body:JSON.stringify({kind:'episode-audio',episodeId:episode.id,contentType:file.type,size:file.size}) }
+          ).then((value) => ({...value,parts:[]}));
+          localStorage.setItem(sessionKey, JSON.stringify(session));
+        }
+        const activeSession = session;
+        if (!activeSession) throw new Error(t('uploadFailed'));
+        setMultipartSession({objectKey:activeSession.objectKey,uploadId:activeSession.uploadId,sessionKey});
+        const partCount = Math.ceil(file.size/activeSession.partSize);
+        for (let partNumber=1; partNumber<=partCount; partNumber++) {
+          if (activeSession.parts.some((part) => part.partNumber === partNumber)) continue;
+          const start = (partNumber-1)*activeSession.partSize;
+          const end = Math.min(start+activeSession.partSize,file.size);
+          const partGrant = await authenticatedRequest<{partUrl:string}>(
+            `/organizations/${organizationId}/podcasts/${podcastId}/media/multipart/part`,
+            { method:'POST', body:JSON.stringify({objectKey:activeSession.objectKey,uploadId:activeSession.uploadId,partNumber}) }
+          );
+          await new Promise<void>((resolve,reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('PUT', partGrant.partUrl);
+            xhr.setRequestHeader('Content-Type', file.type);
+            xhr.upload.onprogress = (event) => {
+              if (event.lengthComputable) {
+                const overall = ((partNumber-1)*activeSession.partSize + event.loaded)/(file.size)*100;
+                setUploadProgress(Math.min(100,Math.round(overall)));
+              }
+            };
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                const etag = xhr.getResponseHeader('ETag')?.replace(/"/g,'') ?? '';
+                if (!etag) { reject(new Error('Multipart server did not return an ETag')); return; }
+                activeSession.parts.push({partNumber,etag});
+                localStorage.setItem(sessionKey, JSON.stringify(activeSession));
+                resolve();
+              } else reject(new Error(`Multipart part upload failed (${xhr.status})`));
+            };
+            xhr.onerror = () => reject(new Error('Multipart upload network error'));
+            xhr.send(file.slice(start,end));
+          });
+        }
+        const completed = await authenticatedRequest<{publicUrl:string}>(
+          `/organizations/${organizationId}/podcasts/${podcastId}/media/multipart/complete`,
+          { method:'POST', body:JSON.stringify({episodeId:episode.id,objectKey:activeSession.objectKey,uploadId:activeSession.uploadId,durationSeconds,parts:activeSession.parts}) }
+        );
+        localStorage.removeItem(sessionKey);
+        setMultipartSession(null);
+        setAudioUrl(absoluteApiUrl(completed.publicUrl));
+        setUploadedMime(file.type);
+        setUploadedSize(file.size);
+        setUploadedDuration(durationSeconds);
+        setProbe(durationSeconds ? {state:'ok',duration:durationSeconds}:{state:'idle'});
+        return;
+      }
       const grant = await authenticatedRequest<{uploadUrl:string;fields:Record<string,string>;objectKey:string}>(
         `/organizations/${organizationId}/podcasts/${podcastId}/media/upload-url`,
         { method:'POST', body:JSON.stringify({kind,episodeId:episode.id,contentType:file.type,size:file.size,width,height}) }
@@ -174,6 +233,20 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
       setFieldError(e instanceof Error ? e.message : t('uploadFailed'));
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function cancelMultipart() {
+    if (!multipartSession) return;
+    try {
+      await authenticatedRequest(`/organizations/${organizationId}/podcasts/${podcastId}/media/multipart/abort`, {
+        method:'POST',
+        body:JSON.stringify({objectKey:multipartSession.objectKey,uploadId:multipartSession.uploadId})
+      });
+      localStorage.removeItem(multipartSession.sessionKey);
+      setMultipartSession(null);
+    } catch (e) {
+      setFieldError(e instanceof Error ? e.message : t('uploadFailed'));
     }
   }
 
@@ -309,6 +382,7 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
           <input type="file" accept="audio/mpeg,audio/mp4,audio/aac,audio/wav,audio/x-wav,audio/ogg,audio/flac" disabled={uploading || busy} onChange={(e) => { const file=e.target.files?.[0]; if(file) void uploadMedia(file,'episode-audio'); e.currentTarget.value=''; }} />
         </label>
       ) : null}
+      {multipartSession ? <button type="button" className="ui-button ui-button--secondary ui-button--md" onClick={() => void cancelMultipart()}>{t('cancelUpload')}</button> : null}
       {editing && audioUrl ? <button type="button" className="ui-button ui-button--secondary ui-button--md" disabled={uploading || busy} onClick={() => void removeMedia('audio')}>{t('removeAudio')}</button> : null}
       <div className="studio-check-row">
         <button type="button" className="ui-button ui-button--secondary ui-button--md" disabled={!audioUrl.trim() || probe.state === 'checking'} onClick={() => void checkAudio()}>

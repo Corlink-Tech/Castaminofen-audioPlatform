@@ -374,6 +374,7 @@
     "uploadAudio": "Upload audio file",
     "uploadEpisodeCover": "Upload episode cover",
     "removeAudio": "Remove audio",
+    "cancelUpload": "Cancel upload",
     "removeEpisodeCover": "Remove episode cover",
     "audioValidation": "Use MP3, M4A, AAC, WAV, OGG or FLAC within the configured size limit.",
     "uploadFailed": "Upload failed.",

@@ -1,13 +1,40 @@
-import { Inject, Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException, ConflictException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
+import { AvatarStorageService } from '../social/avatar-storage.service';
 import type { Prisma } from '../generated/prisma/client';
 import type { CreateEpisodeDto, CreatePodcastDto, UpdatePodcastDto } from './catalog.dto';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
 
 const publicPodcastWhere = { status: 'PUBLISHED' as const, visibility: 'PUBLIC' as const, deletedAt: null };
 
+export function validatePodcastRssXml(xml: string) {
+  if (!XMLValidator.validate(xml)) return { valid:false, errors:['Malformed XML'] };
+  const parser = new XMLParser({ ignoreAttributes:false, attributeNamePrefix:'@_', removeNSPrefix:true });
+  const document = parser.parse(xml) as Record<string, unknown>;
+  const rss = document.rss as Record<string, unknown> | undefined;
+  const channel = rss?.channel as Record<string, unknown> | undefined;
+  if (!rss || !channel) return { valid:false, errors:['Missing rss/channel elements'] };
+  if (rss['@_version'] !== '2.0') return { valid:false, errors:['RSS version must be 2.0'] };
+  const itemsValue = channel.item;
+  const items = Array.isArray(itemsValue) ? itemsValue : itemsValue ? [itemsValue] : [];
+  const errors:string[] = [];
+  for (const item of items) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (!record.title) errors.push('Episode item missing title');
+    if (!record.guid) errors.push('Episode item missing GUID');
+    if (!record.pubDate) errors.push('Episode item missing pubDate');
+    if (!record.enclosure) errors.push('Episode item missing enclosure');
+  }
+  return { valid:errors.length === 0, errors, itemCount:items.length };
+}
+
 @Injectable()
 export class CatalogService {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
+  constructor(
+    @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Optional() @Inject(AvatarStorageService) private readonly mediaStorage?: AvatarStorageService
+  ) {}
 
   async uiNavigation() {
     const navigationDefaults = {
@@ -402,20 +429,22 @@ export class CatalogService {
       where:{
         status:'SCHEDULED',
         scheduledAt:{lte:new Date()},
+        audioUrl:{not:null},
+        podcast:{is:{status:'PUBLISHED',visibility:'PUBLIC',deletedAt:null}},
         ...(episodeId ? {id:episodeId} : {})
       },
-      select:{id:true,podcastId:true}
+      select:{id:true,podcastId:true,scheduledAt:true}
     });
     if (!due.length) return;
     await this.prisma.$transaction(async (tx) => {
-      for (const episode of due) {
-        await tx.episode.update({
-          where:{id:episode.id},
-          data:{status:'PUBLISHED',publishedAt:new Date(),scheduledAt:null}
-        });
-      }
       const counts = new Map<string, number>();
-      for (const episode of due) counts.set(episode.podcastId,(counts.get(episode.podcastId) ?? 0)+1);
+      for (const episode of due) {
+        const promoted = await tx.episode.updateMany({
+          where:{id:episode.id,status:'SCHEDULED',scheduledAt:{lte:new Date()},audioUrl:{not:null}},
+          data:{status:'PUBLISHED',publishedAt:episode.scheduledAt ?? new Date(),scheduledAt:null}
+        });
+        if (promoted.count === 1) counts.set(episode.podcastId,(counts.get(episode.podcastId) ?? 0)+1);
+      }
       for (const [podcastId, increment] of counts) {
         await tx.podcast.update({where:{id:podcastId},data:{totalEpisodes:{increment}}});
       }
@@ -457,7 +486,8 @@ export class CatalogService {
     const now = new Date();
     const lastBuild = podcast.updatedAt > now ? now : podcast.updatedAt;
     const pubDate = podcast.publishedAt ?? podcast.updatedAt;
-    const link = this.absolutePublicUrl(`/podcasts/${encodeURIComponent(podcast.slug)}`)?.replace(/\/api\/v1\//,'/') ?? '';
+    const webBase = (process.env.PUBLIC_WEB_BASE_URL || process.env.WEB_ORIGIN || 'http://localhost:3000').split(',')[0]?.trim().replace(/\/$/, '') || 'http://localhost:3000';
+    const link = `${webBase}/${podcast.language === 'en' ? 'en' : 'fa'}/podcasts/${encodeURIComponent(podcast.slug)}`;
     const publicBase = (process.env.PUBLIC_API_BASE_URL || process.env.API_BASE_URL || 'http://localhost:4000/api/v1').replace(/\/$/, '');
     const podcastImage = this.absolutePublicUrl(podcast.coverImageUrl) ?? (podcast.coverImageUrl?.startsWith('/') ? `${publicBase}${podcast.coverImageUrl}` : null);
     const feedUrl = `${publicBase}/feeds/${encodeURIComponent(podcast.slug)}.xml`;
@@ -492,9 +522,9 @@ export class CatalogService {
       if (!episode.audioUrl) continue;
       const audioUrl = this.absolutePublicUrl(episode.audioUrl);
       if (!audioUrl) continue;
+      if (!episode.audioMimeType || !episode.audioFileSize || episode.audioFileSize <= 0) continue;
       const episodeImage = this.absolutePublicUrl(episode.imageUrl);
       const itemDescription = escape(episode.description ?? episode.subtitle ?? episode.title);
-      const itemContent = escape(episode.description ?? '');
       rss.push(
         '    <item>',
         `      <title>${escape(episode.title)}</title>`,
@@ -506,7 +536,7 @@ export class CatalogService {
         episode.durationSeconds !== null ? `      <itunes:duration>${episode.durationSeconds}</itunes:duration>` : '',
         episode.episodeNumber !== null ? `      <itunes:episode>${episode.episodeNumber}</itunes:episode>` : '',
         episode.seasonNumber !== null ? `      <itunes:season>${episode.seasonNumber}</itunes:season>` : '',
-        `      <itunes:episodeType>${escape((episode.episodeType || 'FULL').toLowerCase())}</itunes:episodeType>`,
+        `      <itunes:episodeType>${escape(['FULL','TRAILER','BONUS'].includes(episode.episodeType || '') ? (episode.episodeType || 'FULL').toLowerCase() : 'full')}</itunes:episodeType>`,
         `      <itunes:explicit>${episode.isExplicit ? 'true' : 'false'}</itunes:explicit>`,
         episodeImage ? `      <itunes:image href="${escape(episodeImage)}"/>` : '',
         episode.description ? `      <content:encoded><![CDATA[${episode.description.replace(/]]>/g,']]]]><![CDATA[>')}]]></content:encoded>` : '',
@@ -514,8 +544,11 @@ export class CatalogService {
         '    </item>'
       );
     }
-    rss.push('  </channel>','</rss');
-    return { xml:rss.filter(Boolean).join('\n'), lastBuildDate:lastBuild.toUTCString(), podcastId:podcast.id };
+    rss.push('  </channel>','</rss>');
+    const xml = rss.filter(Boolean).join('\n');
+    const validation = validatePodcastRssXml(xml);
+    if (!validation.valid) throw new Error(`Generated RSS XML is invalid: ${validation.errors.join('; ')}`);
+    return { xml, lastBuildDate:lastBuild.toUTCString(), podcastId:podcast.id };
   }
 
   async validateRssFeed(organizationId: string, podcastId: string) {
@@ -525,21 +558,32 @@ export class CatalogService {
     });
     if (!podcast) throw new NotFoundException('Podcast not found');
     const errors:string[] = [];
+    const warnings:string[] = [];
     if (podcast.status !== 'PUBLISHED') errors.push('Podcast is not published');
     if (podcast.visibility !== 'PUBLIC') errors.push('Podcast is not public');
     if (!podcast.title.trim()) errors.push('Podcast title is missing');
-    if (!podcast.coverImageUrl) errors.push('Podcast artwork is missing');
+    if (!podcast.coverImageUrl) warnings.push('Podcast artwork is missing');
     for (const episode of podcast.episodes) {
       if (!episode.audioUrl) errors.push(`Episode "${episode.title}" has no audio`);
       if (!episode.audioMimeType) errors.push(`Episode "${episode.title}" has no audio MIME type`);
       if (!episode.audioFileSize) errors.push(`Episode "${episode.title}" has no exact audio file size`);
       if (!episode.guid) errors.push(`Episode "${episode.title}" has no stable GUID`);
     }
+    let xmlValid = false;
+    try {
+      const generated = await this.generateRssFeed(podcast.slug);
+      xmlValid = validatePodcastRssXml(generated.xml).valid;
+      if (!xmlValid) errors.push('Generated RSS XML failed structural validation');
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : 'RSS XML generation failed');
+    }
     return {
       valid:errors.length === 0,
       rssUrl:`/api/v1/feeds/${podcast.slug}.xml`,
       publishedEpisodeCount:podcast.episodes.length,
       lastValidatedAt:new Date(),
+      xmlValid,
+      warnings,
       errors
     };
   }
@@ -548,6 +592,7 @@ export class CatalogService {
     return this.prisma.$transaction(async (tx) => {
       const current = await tx.episode.findFirst({where:{id:episodeId,podcast:{is:{organizationId,deletedAt:null}}},select:{id:true,podcastId:true,status:true}});
       if (!current) throw new NotFoundException('Episode not found');
+      if (this.mediaStorage) await this.mediaStorage.cleanupEpisodeMedia(current.podcastId,episodeId);
       await tx.episode.delete({where:{id:episodeId}});
       if (current.status === 'PUBLISHED') await tx.podcast.update({where:{id:current.podcastId},data:{totalEpisodes:{decrement:1}}});
       return {deleted:true};

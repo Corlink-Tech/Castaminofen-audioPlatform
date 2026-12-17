@@ -35,6 +35,8 @@
     "jose": "6.1.0",
     "pino": "9.9.0",
     "pino-http": "10.5.0",
+    "fast-xml-parser": "5.3.4",
+    "sharp": "0.34.5",
     "dotenv": "16.6.1",
     "ioredis": "5.8.1"
   },

@@ -96,7 +96,7 @@ function PodcastForm({ mode, locale, organizationId, podcast, busy, error, onClo
       return;
     }
     const dimensions = await readImageDimensions(file);
-    if (dimensions.width < 300 || dimensions.height < 300) {
+    if (dimensions.width < 300 || dimensions.height < 300 || dimensions.width !== dimensions.height) {
       setFieldError(t('coverValidation'));
       return;
     }

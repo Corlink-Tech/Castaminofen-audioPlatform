@@ -1,4 +1,4 @@
-import { IsBoolean, IsEmail, IsIn, IsOptional, IsString, IsInt, Min, Max, MaxLength, Matches, IsUrl, IsDateString } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsOptional, IsString, IsInt, Min, Max, MaxLength, Matches, IsUrl, IsDateString, IsArray } from 'class-validator';
 
 export class CreatePodcastDto {
   @IsString() @MaxLength(180) title!: string;
@@ -85,4 +85,25 @@ export class ConfirmPodcastMediaUploadDto {
   @IsOptional() @IsInt() @Min(0) @Max(864000) durationSeconds?: number;
   @IsOptional() @IsInt() @Min(300) @Max(100000) width?: number;
   @IsOptional() @IsInt() @Min(300) @Max(100000) height?: number;
+}
+
+export class InitiatePodcastMultipartDto {
+  @IsIn(['episode-audio']) kind!: 'episode-audio';
+  @IsString() @MaxLength(160) contentType!: string;
+  @IsInt() @Min(1) @Max(536870912) size!: number;
+  @IsString() @Matches(/^c[a-z0-9]+$/) episodeId!: string;
+}
+
+export class PodcastMultipartPartDto {
+  @IsString() @MaxLength(512) objectKey!: string;
+  @IsString() @MaxLength(512) uploadId!: string;
+  @IsInt() @Min(1) @Max(10000) partNumber!: number;
+}
+
+export class CompletePodcastMultipartDto {
+  @IsString() @MaxLength(512) objectKey!: string;
+  @IsString() @MaxLength(512) uploadId!: string;
+  @IsString() @Matches(/^c[a-z0-9]+$/) episodeId!: string;
+  @IsOptional() @IsInt() @Min(0) @Max(864000) durationSeconds?: number;
+  @IsArray() parts!: Array<{partNumber:number;etag:string}>;
 }

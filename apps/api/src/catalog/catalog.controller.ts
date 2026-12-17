@@ -6,7 +6,7 @@ import { AccessTokenGuard } from '../common/guards/access-token.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { CatalogService } from './catalog.service';
-import { CreatePodcastDto, CreateEpisodeDto, UpdatePodcastDto, UpdateEpisodeDto, CreatePodcastMediaUploadDto, ConfirmPodcastMediaUploadDto } from './catalog.dto';
+import { CreatePodcastDto, CreateEpisodeDto, UpdatePodcastDto, UpdateEpisodeDto, CreatePodcastMediaUploadDto, ConfirmPodcastMediaUploadDto, InitiatePodcastMultipartDto, PodcastMultipartPartDto, CompletePodcastMultipartDto } from './catalog.dto';
 import { AvatarStorageService } from '../social/avatar-storage.service';
 
 @ApiExtraModels(CreatePodcastDto, CreateEpisodeDto, UpdatePodcastDto, UpdateEpisodeDto)
@@ -49,7 +49,10 @@ export class CatalogController {
     res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    return res.status(image.status).send(image.body);
+    if (image.body && typeof image.body === 'object' && 'pipe' in image.body) {
+      return image.body.pipe(res.status(image.status));
+    }
+    return image.body ? res.status(image.status).send(image.body) : res.status(image.status).end();
   }
   @Get('episodes/:id/cover')
   async episodeCover(@Param('id') id:string, @Res() res:Response) {
@@ -61,7 +64,10 @@ export class CatalogController {
     res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    return res.status(image.status).send(image.body);
+    if (image.body && typeof image.body === 'object' && 'pipe' in image.body) {
+      return image.body.pipe(res.status(image.status));
+    }
+    return image.body ? res.status(image.status).send(image.body) : res.status(image.status).end();
   }
   @Get('episodes/:id/audio')
   async episodeAudio(@Param('id') id:string, @Headers('range') range:string|undefined, @Res() res:Response) {
@@ -75,7 +81,14 @@ export class CatalogController {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (media.contentRange) res.setHeader('Content-Range', media.contentRange);
     if (media.contentLength) res.setHeader('Content-Length', media.contentLength);
-    return res.status(media.status).send(media.body);
+    if (media.status === 416) return res.status(416).end();
+    if (media.body && typeof media.body === 'object' && 'pipe' in media.body) {
+      const body = media.body;
+      res.on('close', () => { if (!res.writableEnded && typeof body.destroy === 'function') body.destroy(); });
+      body.on('error', () => { if (!res.headersSent) res.status(502).end(); else res.destroy(); });
+      return body.pipe(res.status(media.status));
+    }
+    return res.status(media.status).end();
   }
 }
 
@@ -134,6 +147,57 @@ export class CreatorPodcastsController {
       ...(body.durationSeconds !== undefined ? {durationSeconds:body.durationSeconds} : {}),
       ...(body.width !== undefined ? {width:body.width} : {}),
       ...(body.height !== undefined ? {height:body.height} : {})
+    });
+  }
+
+  @Post(':podcastId/media/multipart/initiate')
+  @RequirePermissions('podcast.update')
+  initiateMultipart(
+    @Param('organizationId') organizationId:string,@Param('podcastId') podcastId:string,
+    @Req() req:AuthenticatedRequest,@Body() body:InitiatePodcastMultipartDto
+  ) {
+    return this.mediaStorage.initiatePodcastMultipartUpload({
+      userId:req.auth.userId,organizationId,podcastId,episodeId:body.episodeId,
+      contentType:body.contentType,size:body.size
+    });
+  }
+
+  @Post(':podcastId/media/multipart/part')
+  @RequirePermissions('podcast.update')
+  multipartPart(
+    @Param('organizationId') organizationId:string,@Param('podcastId') podcastId:string,
+    @Req() req:AuthenticatedRequest,@Body() body:PodcastMultipartPartDto
+  ) {
+    void organizationId;
+    return this.mediaStorage.multipartPartUrl({
+      userId:req.auth.userId,organizationId,podcastId,
+      objectKey:body.objectKey,uploadId:body.uploadId,partNumber:body.partNumber
+    });
+  }
+
+  @Post(':podcastId/media/multipart/complete')
+  @RequirePermissions('podcast.update')
+  completeMultipart(
+    @Param('organizationId') organizationId:string,@Param('podcastId') podcastId:string,
+    @Req() req:AuthenticatedRequest,@Body() body:CompletePodcastMultipartDto
+  ) {
+    return this.mediaStorage.completePodcastMultipartUpload({
+      userId:req.auth.userId,organizationId,podcastId,episodeId:body.episodeId,
+      objectKey:body.objectKey,uploadId:body.uploadId,
+      ...(body.durationSeconds !== undefined ? {durationSeconds:body.durationSeconds}:{}),
+      parts:body.parts
+    });
+  }
+
+  @Post(':podcastId/media/multipart/abort')
+  @RequirePermissions('podcast.update')
+  abortMultipart(
+    @Param('organizationId') organizationId:string,@Param('podcastId') podcastId:string,
+    @Req() req:AuthenticatedRequest,@Body() body:{objectKey:string;uploadId:string}
+  ) {
+    void organizationId;
+    return this.mediaStorage.abortPodcastMultipartUpload({
+      userId:req.auth.userId,podcastId,objectKey:body.objectKey,uploadId:body.uploadId
     });
   }
 

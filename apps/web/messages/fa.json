@@ -374,6 +374,7 @@
     "uploadAudio": "آپلود فایل صوتی",
     "uploadEpisodeCover": "آپلود کاور قسمت",
     "removeAudio": "حذف فایل صوتی",
+    "cancelUpload": "لغو آپلود",
     "removeEpisodeCover": "حذف کاور قسمت",
     "audioValidation": "فایل MP3، M4A، AAC، WAV، OGG یا FLAC و در حد مجاز انتخاب کنید.",
     "uploadFailed": "آپلود ناموفق بود.",
