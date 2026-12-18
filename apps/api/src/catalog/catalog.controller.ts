@@ -78,6 +78,7 @@ export class CatalogController {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', media.contentType);
     res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (media.contentRange) res.setHeader('Content-Range', media.contentRange);
     if (media.contentLength) res.setHeader('Content-Length', media.contentLength);

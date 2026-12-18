@@ -188,7 +188,14 @@ export class CatalogService {
     });
     if (!podcast) throw new NotFoundException('Podcast not found');
     const creatorProfile = podcast.creator?.profile;
-    return { ...podcast, creator: podcast.creator?.status === 'ACTIVE' && creatorProfile?.visibility === 'PUBLIC' ? { profile: { displayName: creatorProfile.displayName, handle: creatorProfile.handle } } : null };
+    return {
+      ...podcast,
+      episodes: podcast.episodes.map((episode) => ({
+        ...episode,
+        audioFileSize: episode.audioFileSize === null ? null : Number(episode.audioFileSize)
+      })),
+      creator: podcast.creator?.status === 'ACTIVE' && creatorProfile?.visibility === 'PUBLIC' ? { profile: { displayName: creatorProfile.displayName, handle: creatorProfile.handle } } : null
+    };
   }
 
   async getCreator(handle: string) {
@@ -237,7 +244,10 @@ export class CatalogService {
         podcast:{select:{title:true,slug:true,coverImageUrl:true,author:true}} }
     });
     if (!episode) throw new NotFoundException('Episode not found');
-    return episode;
+    return {
+      ...episode,
+      audioFileSize: episode.audioFileSize === null ? null : Number(episode.audioFileSize)
+    };
   }
 
 
@@ -299,12 +309,16 @@ export class CatalogService {
   }
 
   async listOrganizationEpisodes(organizationId: string, podcastId?: string) {
-    return this.prisma.episode.findMany({
+    const episodes = await this.prisma.episode.findMany({
       where: { podcast: { is: { organizationId, deletedAt: null } }, ...(podcastId ? { podcastId } : {}) },
       orderBy: [{ updatedAt: 'desc' }], take: 200,
       select: { id:true,podcastId:true,title:true,subtitle:true,slug:true,description:true,author:true,websiteUrl:true,episodeType:true,episodeNumber:true,seasonNumber:true,audioUrl:true,audioMimeType:true,audioFileSize:true,durationSeconds:true,imageUrl:true,status:true,publishedAt:true,scheduledAt:true,isExplicit:true,createdAt:true,updatedAt:true,
         podcast: { select: { title:true,slug:true } } }
     });
+    return episodes.map((episode) => ({
+      ...episode,
+      audioFileSize: episode.audioFileSize === null ? null : Number(episode.audioFileSize)
+    }));
   }
 
   async studioOverview(organizationId: string) {

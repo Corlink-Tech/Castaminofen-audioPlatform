@@ -62,14 +62,16 @@ export function CreatorStudio({ locale }: { locale: Locale }) {
     setError('');
     setStudioLoading(true);
     try {
-      const [podcastRows, episodeRows, stats] = await Promise.all([
+      const [podcastResult, episodeResult, statsResult] = await Promise.allSettled([
         authenticatedRequest<Podcast[]>(`/organizations/${id}/studio/podcasts`),
         authenticatedRequest<Episode[]>(`/organizations/${id}/studio/episodes`),
         authenticatedRequest<Overview>(`/organizations/${id}/studio/overview`).catch(() => null)
       ]);
-      setPodcasts(podcastRows);
-      setEpisodes(episodeRows);
-      setOverview(stats);
+      if (podcastResult.status === 'fulfilled') setPodcasts(podcastResult.value);
+      if (episodeResult.status === 'fulfilled') setEpisodes(episodeResult.value);
+      if (statsResult.status === 'fulfilled') setOverview(statsResult.value);
+      const failed = [podcastResult, episodeResult, statsResult].find((result) => result.status === 'rejected');
+      if (failed?.status === 'rejected') setError(errorText(failed.reason, t('unableToLoadCreator')));
     } catch (e) {
       setError(errorText(e, t('unableToLoadCreator')));
     } finally {

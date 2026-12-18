@@ -4,6 +4,28 @@ import { CatalogService, validatePodcastRssXml } from './catalog.service';
 import { AvatarStorageService } from '../social/avatar-storage.service';
 
 describe('CatalogService creator studio', () => {
+  it('serializes Studio episode file sizes as numbers instead of BigInt', async () => {
+    const prisma = {
+      episode: {
+        findMany: vi.fn().mockResolvedValue([{
+          id:'ep1',podcastId:'pod1',title:'Episode',subtitle:null,slug:'episode',description:null,author:null,
+          websiteUrl:null,episodeType:'FULL',episodeNumber:null,seasonNumber:null,audioUrl:'/audio.mp3',
+          audioMimeType:'audio/mpeg',audioFileSize:BigInt(26_466_300),durationSeconds:300,imageUrl:null,
+          status:'DRAFT',publishedAt:null,scheduledAt:null,isExplicit:false,createdAt:new Date(),
+          updatedAt:new Date(),podcast:{title:'Podcast',slug:'podcast'}
+        }])
+      }
+    };
+    const service = new CatalogService(prisma as never);
+    const rows = await service.listOrganizationEpisodes('org1');
+    expect(prisma.episode.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ podcast: expect.objectContaining({ is: expect.objectContaining({ organizationId:'org1',deletedAt:null }) }) })
+    }));
+    expect(rows[0]?.audioFileSize).toBe(26_466_300);
+    expect(typeof rows[0]?.audioFileSize).toBe('number');
+    expect(() => JSON.stringify(rows)).not.toThrow();
+  });
+
   it('returns an honest empty overview when an organization has no podcasts', async () => {
     const prisma = { podcast: { findMany: vi.fn().mockResolvedValue([]) } };
     const service = new CatalogService(prisma as never);
