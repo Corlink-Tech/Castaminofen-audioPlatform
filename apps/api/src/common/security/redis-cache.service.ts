@@ -4,7 +4,7 @@ import Redis from 'ioredis';
 @Injectable()
 export class RedisCacheService implements OnApplicationShutdown {
   private readonly redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6390', {
-    lazyConnect: true, maxRetriesPerRequest: 1, enableOfflineQueue: false,
+    maxRetriesPerRequest: 1, enableOfflineQueue: false,
     connectTimeout: 5000, retryStrategy: (attempt) => Math.min(attempt * 250, 2000)
   });
 

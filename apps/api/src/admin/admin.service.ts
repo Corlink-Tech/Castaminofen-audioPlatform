@@ -84,10 +84,31 @@ export class AdminService {
     return { items, page, pageSize: take, total };
   }
   async moderateEpisode(actorId: string, id: string, status: 'DRAFT'|'PUBLISHED'|'FAILED', reason?: string) {
-    const current = await this.prisma.episode.findUnique({ where: { id }, select: { id: true, status: true } });
+    const current = await this.prisma.episode.findUnique({
+      where: { id },
+      select: { id:true,status:true,podcastId:true,audioUrl:true,podcast:{select:{status:true,visibility:true,deletedAt:true}} }
+    });
     if (!current) throw new NotFoundException('Episode not found');
+    if (status === 'PUBLISHED') {
+      if (!current.audioUrl) throw new BadRequestException('An audio URL is required before publishing an episode');
+      if (current.podcast.deletedAt || current.podcast.status !== 'PUBLISHED' || current.podcast.visibility !== 'PUBLIC') {
+        throw new BadRequestException('The podcast must be published and public before episodes can be published');
+      }
+      if (current.audioUrl.startsWith('/api/v1/catalog/episodes/')) {
+        const confirmed = await this.prisma.podcastMediaUpload.findFirst({
+          where:{podcastId:current.podcastId,episodeId:id,kind:'episode-audio',usedAt:{not:null}},
+          select:{id:true}
+        });
+        if (!confirmed) throw new BadRequestException('Episode audio must be confirmed by the server before it can be published');
+      }
+    }
     return this.prisma.$transaction(async (tx) => {
       const item = await tx.episode.update({ where: { id }, data: { status, ...(status === 'PUBLISHED' ? { publishedAt: new Date() } : {}) }, select: { id: true, title: true, status: true } });
+      if (current.status !== 'PUBLISHED' && status === 'PUBLISHED') {
+        await tx.podcast.update({where:{id:current.podcastId},data:{totalEpisodes:{increment:1}}});
+      } else if (current.status === 'PUBLISHED' && status !== 'PUBLISHED') {
+        await tx.podcast.update({where:{id:current.podcastId},data:{totalEpisodes:{decrement:1}}});
+      }
       await tx.auditLog.create({ data: { actorUserId: actorId, action: 'admin.episode_moderated', targetType: 'episode', targetId: id, metadata: { previousStatus: current.status, status, reason: reason ?? null } } });
       return item;
     });

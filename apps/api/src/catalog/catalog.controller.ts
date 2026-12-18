@@ -175,6 +175,18 @@ export class CreatorPodcastsController {
     });
   }
 
+  @Post(':podcastId/media/multipart/parts')
+  @RequirePermissions('podcast.update')
+  multipartParts(
+    @Param('organizationId') organizationId:string,@Param('podcastId') podcastId:string,
+    @Req() req:AuthenticatedRequest,@Body() body:{objectKey:string;uploadId:string}
+  ) {
+    void organizationId;
+    return this.mediaStorage.multipartListParts({
+      userId:req.auth.userId,podcastId,objectKey:body.objectKey,uploadId:body.uploadId
+    });
+  }
+
   @Post(':podcastId/media/multipart/complete')
   @RequirePermissions('podcast.update')
   completeMultipart(

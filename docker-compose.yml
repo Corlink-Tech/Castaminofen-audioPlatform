@@ -30,6 +30,10 @@ services:
       MINIO_ROOT_PASSWORD: minio_dev_secret
       MINIO_DEFAULT_BUCKETS: audio-local
       MINIO_API_CORS_ALLOW_ORIGIN: http://localhost:3000,http://127.0.0.1:3000
+      MINIO_API_CORS_ALLOW_METHODS: GET,HEAD,PUT,POST,DELETE,OPTIONS
+      MINIO_API_CORS_ALLOW_HEADERS: "*"
+      MINIO_API_CORS_ALLOW_EXPOSE_HEADERS: ETag,Content-Length,Content-Range
+      MINIO_API_CORS_ALLOW_CREDENTIALS: "true"
       MINIO_DATA_DIR: /bitnami/minio/data
     ports:
       - "9000:9000"

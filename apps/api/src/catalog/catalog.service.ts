@@ -349,11 +349,21 @@ export class CatalogService {
 
   async updateEpisode(organizationId: string, episodeId: string, input: Partial<CreateEpisodeDto>) {
     return this.prisma.$transaction(async (tx) => {
-      const current = await tx.episode.findFirst({ where:{id:episodeId,podcast:{is:{organizationId,deletedAt:null}}}, select:{id:true,podcastId:true,status:true,audioUrl:true,scheduledAt:true} });
+      const current = await tx.episode.findFirst({ where:{id:episodeId,podcast:{is:{organizationId,deletedAt:null}}}, select:{id:true,podcastId:true,status:true,audioUrl:true,scheduledAt:true,podcast:{select:{status:true,visibility:true}}} });
       if (!current) throw new NotFoundException('Episode not found');
       const nextAudioUrl = input.audioUrl !== undefined ? input.audioUrl : current.audioUrl;
       const nextStatus = input.status ?? current.status;
       if (['PUBLISHED','SCHEDULED'].includes(nextStatus) && !nextAudioUrl) throw new BadRequestException('An audio URL is required before publishing or scheduling an episode');
+      if (['PUBLISHED','SCHEDULED'].includes(nextStatus) && typeof nextAudioUrl === 'string' && nextAudioUrl.startsWith('/api/v1/catalog/episodes/')) {
+        const confirmed = await tx.podcastMediaUpload.findFirst({
+          where:{podcastId:current.podcastId,episodeId,kind:'episode-audio',usedAt:{not:null},objectKey:{startsWith:`podcasts/${current.podcastId}/episode-audio/${episodeId}/`}},
+          select:{id:true}
+        });
+        if (!confirmed) throw new BadRequestException('Episode audio must be confirmed by the server before it can be published');
+      }
+      if (['PUBLISHED','SCHEDULED'].includes(nextStatus) && (current.podcast.status !== 'PUBLISHED' || current.podcast.visibility !== 'PUBLIC')) {
+        throw new BadRequestException('The podcast must be published and public before episodes can be published or scheduled');
+      }
       if (nextStatus === 'SCHEDULED' && !input.scheduledAt && !current.scheduledAt) throw new BadRequestException('A publication date is required when scheduling an episode');
       const scheduledAt = input.scheduledAt ? new Date(input.scheduledAt) : undefined;
       if (scheduledAt && Number.isNaN(scheduledAt.getTime())) throw new BadRequestException('Invalid scheduled publication date');
@@ -371,6 +381,7 @@ export class CatalogService {
         ...(input.audioMimeType !== undefined ? {audioMimeType:input.audioMimeType} : {}),
         ...(input.audioFileSize !== undefined ? {audioFileSize:BigInt(input.audioFileSize)} : {}),
         ...(input.durationSeconds !== undefined ? {durationSeconds:input.durationSeconds} : {}),
+        ...(input.audioUrl !== undefined ? {sourceUpdatedAt:new Date()} : {}),
         ...(input.imageUrl !== undefined ? {imageUrl:input.imageUrl} : {}),
         ...(input.isExplicit !== undefined ? {isExplicit:input.isExplicit} : {}),
         ...(input.status !== undefined ? {
@@ -440,7 +451,10 @@ export class CatalogService {
       const counts = new Map<string, number>();
       for (const episode of due) {
         const promoted = await tx.episode.updateMany({
-          where:{id:episode.id,status:'SCHEDULED',scheduledAt:{lte:new Date()},audioUrl:{not:null}},
+          where:{
+            id:episode.id,status:'SCHEDULED',scheduledAt:{lte:new Date()},audioUrl:{not:null},
+            podcast:{is:{status:'PUBLISHED',visibility:'PUBLIC',deletedAt:null}}
+          },
           data:{status:'PUBLISHED',publishedAt:episode.scheduledAt ?? new Date(),scheduledAt:null}
         });
         if (promoted.count === 1) counts.set(episode.podcastId,(counts.get(episode.podcastId) ?? 0)+1);
@@ -589,24 +603,29 @@ export class CatalogService {
   }
 
   async deleteEpisode(organizationId: string, episodeId: string) {
-    return this.prisma.$transaction(async (tx) => {
+    let podcastId: string | null = null;
+    await this.prisma.$transaction(async (tx) => {
       const current = await tx.episode.findFirst({where:{id:episodeId,podcast:{is:{organizationId,deletedAt:null}}},select:{id:true,podcastId:true,status:true}});
       if (!current) throw new NotFoundException('Episode not found');
-      if (this.mediaStorage) await this.mediaStorage.cleanupEpisodeMedia(current.podcastId,episodeId);
+      podcastId = current.podcastId;
       await tx.episode.delete({where:{id:episodeId}});
       if (current.status === 'PUBLISHED') await tx.podcast.update({where:{id:current.podcastId},data:{totalEpisodes:{decrement:1}}});
-      return {deleted:true};
     });
+    if (this.mediaStorage && podcastId) await this.mediaStorage.cleanupEpisodeMedia(podcastId,episodeId);
+    return {deleted:true};
   }
 
   async createEpisode(organizationId: string, podcastId: string, input: CreateEpisodeDto) {
     return this.prisma.$transaction(async (tx) => {
-      const podcast = await tx.podcast.findFirst({ where:{id:podcastId,organizationId,deletedAt:null}, select:{id:true} });
+      const podcast = await tx.podcast.findFirst({ where:{id:podcastId,organizationId,deletedAt:null}, select:{id:true,status:true,visibility:true} });
       if (!podcast) throw new NotFoundException('Podcast not found');
       const duplicate = await tx.episode.findUnique({ where:{podcastId_slug:{podcastId,slug:input.slug}}, select:{id:true} });
       if (duplicate) throw new ConflictException('Episode slug already exists in this podcast');
       const status = input.status ?? 'DRAFT';
       if (['PUBLISHED','SCHEDULED'].includes(status) && !input.audioUrl) throw new BadRequestException('An audio URL is required before publishing or scheduling an episode');
+      if (['PUBLISHED','SCHEDULED'].includes(status) && (podcast.status !== 'PUBLISHED' || podcast.visibility !== 'PUBLIC')) {
+        throw new BadRequestException('The podcast must be published and public before episodes can be published or scheduled');
+      }
       const scheduledAt = input.scheduledAt ? new Date(input.scheduledAt) : null;
       if (scheduledAt && Number.isNaN(scheduledAt.getTime())) throw new BadRequestException('Invalid scheduled publication date');
       if (status === 'SCHEDULED' && (!scheduledAt || scheduledAt <= new Date())) throw new BadRequestException('A future scheduled publication date is required');
@@ -624,6 +643,7 @@ export class CatalogService {
         ...(input.audioFileSize !== undefined ? {audioFileSize:BigInt(input.audioFileSize)} : {}),
         ...(input.durationSeconds !== undefined ? {durationSeconds:input.durationSeconds} : {}),
         ...(input.imageUrl !== undefined ? {imageUrl:input.imageUrl} : {}),
+        ...(input.audioUrl !== undefined ? {sourceUpdatedAt:new Date()} : {}),
         isExplicit:input.isExplicit ?? false, status,
         ...(status === 'PUBLISHED' ? {publishedAt:new Date()} : {}),
         ...(status === 'SCHEDULED' ? {scheduledAt} : {})

@@ -79,6 +79,7 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [multipartSession, setMultipartSession] = useState<{objectKey:string;uploadId:string;sessionKey:string}|null>(null);
+  const [multipartXhr, setMultipartXhr] = useState<XMLHttpRequest|null>(null);
   const [uploadedMime, setUploadedMime] = useState('');
   const [uploadedSize, setUploadedSize] = useState<number|undefined>();
   const [uploadedDuration, setUploadedDuration] = useState<number|undefined>();
@@ -145,9 +146,10 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
       if (width !== undefined && (width < 300 || (height ?? 0) < 300 || width !== height)) throw new Error(t('coverValidation'));
       if (kind === 'episode-audio' && file.size > 25*1024*1024) {
         const sessionKey = `castaminofen-multipart:${episode.id}:${file.name}:${file.size}:${file.type}`;
-        let session = JSON.parse(localStorage.getItem(sessionKey) ?? 'null') as {objectKey:string;uploadId:string;partSize:number;parts:Array<{partNumber:number;etag:string}>}|null;
-        if (!session) {
-          session = await authenticatedRequest<{objectKey:string;uploadId:string;partSize:number}>(
+        let session = JSON.parse(localStorage.getItem(sessionKey) ?? 'null') as {objectKey:string;uploadId:string;partSize:number;expiresAt:string;parts:Array<{partNumber:number;etag:string}>}|null;
+        if (!session || new Date(session.expiresAt).getTime() <= Date.now()) {
+          if (session) localStorage.removeItem(sessionKey);
+          session = await authenticatedRequest<{objectKey:string;uploadId:string;partSize:number;expiresAt:string}>(
             `/organizations/${organizationId}/podcasts/${podcastId}/media/multipart/initiate`,
             { method:'POST', body:JSON.stringify({kind:'episode-audio',episodeId:episode.id,contentType:file.type,size:file.size}) }
           ).then((value) => ({...value,parts:[]}));
@@ -156,6 +158,17 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
         const activeSession = session;
         if (!activeSession) throw new Error(t('uploadFailed'));
         setMultipartSession({objectKey:activeSession.objectKey,uploadId:activeSession.uploadId,sessionKey});
+        const persisted = await authenticatedRequest<{parts:Array<{partNumber:number;etag:string}>}>(
+          `/organizations/${organizationId}/podcasts/${podcastId}/media/multipart/parts`,
+          { method:'POST', body:JSON.stringify({objectKey:activeSession.objectKey,uploadId:activeSession.uploadId}) }
+        );
+        for (const part of persisted.parts) {
+          if (!activeSession.parts.some((existing) => existing.partNumber === part.partNumber)) {
+            activeSession.parts.push({partNumber:part.partNumber,etag:part.etag});
+          }
+        }
+        activeSession.parts.sort((a,b) => a.partNumber-b.partNumber);
+        localStorage.setItem(sessionKey, JSON.stringify(activeSession));
         const partCount = Math.ceil(file.size/activeSession.partSize);
         for (let partNumber=1; partNumber<=partCount; partNumber++) {
           if (activeSession.parts.some((part) => part.partNumber === partNumber)) continue;
@@ -167,6 +180,7 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
           );
           await new Promise<void>((resolve,reject) => {
             const xhr = new XMLHttpRequest();
+            setMultipartXhr(xhr);
             xhr.open('PUT', partGrant.partUrl);
             xhr.setRequestHeader('Content-Type', file.type);
             xhr.upload.onprogress = (event) => {
@@ -176,6 +190,7 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
               }
             };
             xhr.onload = () => {
+              setMultipartXhr(null);
               if (xhr.status >= 200 && xhr.status < 300) {
                 const etag = xhr.getResponseHeader('ETag')?.replace(/"/g,'') ?? '';
                 if (!etag) { reject(new Error('Multipart server did not return an ETag')); return; }
@@ -184,7 +199,10 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
                 resolve();
               } else reject(new Error(`Multipart part upload failed (${xhr.status})`));
             };
-            xhr.onerror = () => reject(new Error('Multipart upload network error'));
+            xhr.onerror = () => {
+              setMultipartXhr(null);
+              reject(new Error('Multipart upload network error'));
+            };
             xhr.send(file.slice(start,end));
           });
         }
@@ -239,6 +257,7 @@ function EpisodeForm({ mode, podcasts, organizationId, defaultPodcastId, episode
   async function cancelMultipart() {
     if (!multipartSession) return;
     try {
+      multipartXhr?.abort();
       await authenticatedRequest(`/organizations/${organizationId}/podcasts/${podcastId}/media/multipart/abort`, {
         method:'POST',
         body:JSON.stringify({objectKey:multipartSession.objectKey,uploadId:multipartSession.uploadId})

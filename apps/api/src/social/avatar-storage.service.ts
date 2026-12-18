@@ -285,6 +285,18 @@ export class AvatarStorageService {
     if (!podcast) throw new NotFoundException('Podcast not found');
     const episode = await this.db.episode.findFirst({where:{id:input.episodeId,podcastId:podcast.id},select:{id:true}});
     if (!episode) throw new NotFoundException('Episode not found');
+    const expired = await this.db.podcastMediaUpload.findMany({
+      where:{podcastId:podcast.id,episodeId:episode.id,userId:input.userId,uploadMode:'MULTIPART',usedAt:null,abortedAt:null,expiresAt:{lt:new Date()}},
+      select:{objectKey:true,uploadId:true}
+    });
+    for (const grant of expired) {
+      if (grant.uploadId) {
+        await fetch(this.sign('DELETE',grant.objectKey,300,undefined,undefined,false,{uploadId:grant.uploadId}),{method:'DELETE',signal:AbortSignal.timeout(8000)}).catch(()=>undefined);
+      }
+    }
+    await this.db.podcastMediaUpload.deleteMany({
+      where:{podcastId:podcast.id,episodeId:episode.id,userId:input.userId,uploadMode:'MULTIPART',usedAt:null,abortedAt:null,expiresAt:{lt:new Date()}}
+    });
     const ext = input.contentType === 'audio/mpeg' ? 'mp3'
       : input.contentType === 'audio/mp4' || input.contentType === 'audio/x-m4a' ? 'm4a'
       : input.contentType === 'audio/aac' ? 'aac'
@@ -304,11 +316,16 @@ export class AvatarStorageService {
     if (!createResponse.ok) throw new ServiceUnavailableException(`Could not initiate multipart upload (HTTP ${createResponse.status})`);
     const uploadId = xml.match(/<UploadId>([^<]+)<\/UploadId>/)?.[1];
     if (!uploadId) throw new ServiceUnavailableException('Multipart upload did not return an upload ID');
-    await this.db.podcastMediaUpload.create({data:{
-      podcastId:podcast.id,episodeId:episode.id,userId:input.userId,kind:'episode-audio',
-      objectKey,contentType:input.contentType,expectedSize:BigInt(input.size),expiresAt,
-      uploadId,uploadMode:'MULTIPART',partSize:5*1024*1024
-    }});
+    try {
+      await this.db.podcastMediaUpload.create({data:{
+        podcastId:podcast.id,episodeId:episode.id,userId:input.userId,kind:'episode-audio',
+        objectKey,contentType:input.contentType,expectedSize:BigInt(input.size),expiresAt,
+        uploadId,uploadMode:'MULTIPART',partSize:5*1024*1024
+      }});
+    } catch (error) {
+      await fetch(this.sign('DELETE',objectKey,300,undefined,undefined,false,{uploadId}),{method:'DELETE',signal:AbortSignal.timeout(8000)}).catch(()=>undefined);
+      throw error;
+    }
     return {objectKey,uploadId,partSize:5*1024*1024,expiresAt,maxBytes:maxBytes};
   }
 
@@ -321,6 +338,33 @@ export class AvatarStorageService {
     if (!Number.isInteger(input.partNumber) || input.partNumber < 1 || input.partNumber > 10000) throw new BadRequestException('Invalid multipart part number');
     const url = this.sign('PUT',input.objectKey,3600,upload.contentType,undefined,true,{partNumber:String(input.partNumber),uploadId:input.uploadId});
     return {partUrl:url,expiresAt:new Date(Date.now()+3600*1000)};
+  }
+
+  async multipartListParts(input:{userId:string;podcastId:string;objectKey:string;uploadId:string}) {
+    const upload = await this.db.podcastMediaUpload.findFirst({
+      where:{userId:input.userId,podcastId:input.podcastId,objectKey:input.objectKey,uploadId:input.uploadId,uploadMode:'MULTIPART',usedAt:null,abortedAt:null,expiresAt:{gt:new Date()}},
+      select:{id:true}
+    });
+    if (!upload) throw new NotFoundException('Multipart upload session not found or expired');
+    const listUrl = this.sign('GET',input.objectKey,300,undefined,undefined,false,{uploadId:input.uploadId});
+    let response: Response;
+    try {
+      response = await fetch(listUrl,{method:'GET',signal:AbortSignal.timeout(8000),cache:'no-store'});
+    } catch {
+      throw new ServiceUnavailableException('Could not read multipart upload parts');
+    }
+    if (!response.ok) throw new ServiceUnavailableException(`Could not read multipart upload parts (HTTP ${response.status})`);
+    const xml = await response.text();
+    const parts = [...xml.matchAll(/<Part>([\s\S]*?)<\/Part>/g)].map((match) => {
+      const body = match[1] ?? '';
+      const partNumber = Number(body.match(/<PartNumber>([^<]+)<\/PartNumber>/)?.[1]);
+      const rawEtag = body.match(/<ETag>([^<]+)<\/ETag>/)?.[1] ?? '';
+      const size = Number(body.match(/<Size>([^<]+)<\/Size>/)?.[1]);
+      const etag = rawEtag.replace(/&quot;/g,'"').replace(/&#34;/g,'"').replace(/^"|"$/g,'');
+      return {partNumber,etag,size};
+    }).filter((part) => Number.isSafeInteger(part.partNumber) && part.partNumber >= 1 && part.etag.length > 0 && Number.isSafeInteger(part.size) && part.size >= 0)
+      .sort((a,b) => a.partNumber-b.partNumber);
+    return {parts};
   }
 
   async completePodcastMultipartUpload(input:{
@@ -336,6 +380,26 @@ export class AvatarStorageService {
     const sorted = [...input.parts].sort((a,b)=>a.partNumber-b.partNumber);
     if (sorted.some((part,index)=>!Number.isInteger(part.partNumber) || part.partNumber<1 || part.partNumber>10000 || !/^"?[A-Za-z0-9-]+"?$/.test(part.etag) || (index>0 && sorted[index-1]!.partNumber >= part.partNumber))) {
       throw new BadRequestException('Multipart parts are invalid or duplicated');
+    }
+    const listed = await this.multipartListParts({
+      userId:input.userId,podcastId:input.podcastId,objectKey:input.objectKey,uploadId:input.uploadId
+    }).catch((error) => {
+      if (error instanceof NotFoundException) throw error;
+      throw error;
+    });
+    const listedSorted = listed.parts;
+    if (listedSorted.length !== sorted.length ||
+        listedSorted.some((part,index) => part.partNumber !== sorted[index]?.partNumber ||
+          part.etag !== sorted[index]?.etag.replace(/"/g,''))) {
+      throw new BadRequestException('Multipart parts do not match the uploaded object');
+    }
+    if (listedSorted.some((part,index) => index === 0 ? part.partNumber !== 1 : part.partNumber !== listedSorted[index-1]!.partNumber + 1)) {
+      throw new BadRequestException('Multipart part sequence is invalid');
+    }
+    const uploadedSize = listedSorted.reduce((total,part) => total+part.size,0);
+    if (!Number.isSafeInteger(uploadedSize) || BigInt(uploadedSize) !== upload.expectedSize) {
+      await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{abortedAt:new Date()}}).catch(()=>undefined);
+      throw new BadRequestException('Completed multipart upload size does not match the approved upload');
     }
     const xml = `<CompleteMultipartUpload>${sorted.map(part=>`<Part><PartNumber>${part.partNumber}</PartNumber><ETag>${this.xmlEscape(part.etag.replace(/"/g,''))}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
     const completeUrl = this.sign('POST',input.objectKey,300,undefined,undefined,false,{uploadId:input.uploadId});
@@ -359,14 +423,32 @@ export class AvatarStorageService {
       await fetch(this.sign('DELETE',input.objectKey,60)).catch(()=>undefined);
       throw new BadRequestException('Completed multipart upload metadata does not match the approved upload');
     }
-    await this.db.$transaction(async (tx) => {
-      await tx.episode.update({where:{id:input.episodeId},data:{
-        audioUrl:`/api/v1/catalog/episodes/${input.episodeId}/audio`,
-        audioMimeType:upload.contentType,audioFileSize:upload.expectedSize,
-        ...(input.durationSeconds !== undefined ? {durationSeconds:Math.max(0,Math.floor(input.durationSeconds))}:{})
-      }});
-      await tx.podcastMediaUpload.update({where:{id:upload.id},data:{usedAt:new Date(),completedAt:new Date()}});
+    try {
+      await this.db.$transaction(async (tx) => {
+        await tx.episode.update({where:{id:input.episodeId},data:{
+          audioUrl:`/api/v1/catalog/episodes/${input.episodeId}/audio`,
+          audioMimeType:upload.contentType,audioFileSize:upload.expectedSize,
+          sourceUpdatedAt:new Date(),
+          ...(input.durationSeconds !== undefined ? {durationSeconds:Math.max(0,Math.floor(input.durationSeconds))}:{})
+        }});
+        await tx.podcastMediaUpload.update({where:{id:upload.id},data:{usedAt:new Date(),completedAt:new Date()}});
+      });
+    } catch (error) {
+      await fetch(this.sign('DELETE',input.objectKey,60)).catch(()=>undefined);
+      await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{abortedAt:new Date()}}).catch(()=>undefined);
+      throw error;
+    }
+    const previous = await this.db.podcastMediaUpload.findMany({
+      where:{podcastId:input.podcastId,episodeId:input.episodeId,kind:'episode-audio',usedAt:{not:null},objectKey:{not:input.objectKey}},
+      orderBy:{usedAt:'desc'},take:20,select:{id:true,objectKey:true}
     });
+    for (const oldUpload of previous) {
+      const stillReferenced = await this.db.podcastMediaUpload.count({
+        where:{objectKey:oldUpload.objectKey,usedAt:{not:null},NOT:{id:oldUpload.id}}
+      });
+      if (stillReferenced === 0) await fetch(this.sign('DELETE',oldUpload.objectKey,60)).catch(()=>undefined);
+      await this.db.podcastMediaUpload.delete({where:{id:oldUpload.id}}).catch(()=>undefined);
+    }
     return {uploaded:true,objectKey:input.objectKey,publicUrl:`/api/v1/catalog/episodes/${input.episodeId}/audio`,size:actualSize,contentType:upload.contentType};
   }
 
@@ -376,9 +458,10 @@ export class AvatarStorageService {
       select:{id:true}
     });
     if (!upload) throw new NotFoundException('Multipart upload session not found');
-    await fetch(this.sign('DELETE',input.objectKey,300,undefined,undefined,false,{uploadId:input.uploadId}),{
+    const abortResponse = await fetch(this.sign('DELETE',input.objectKey,300,undefined,undefined,false,{uploadId:input.uploadId}),{
       method:'DELETE',signal:AbortSignal.timeout(15000)
-    }).catch(()=>undefined);
+    }).catch(()=>null);
+    if (!abortResponse?.ok) throw new ServiceUnavailableException('Could not abort multipart upload in object storage');
     await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{abortedAt:new Date()}});
     return {aborted:true};
   }
@@ -465,24 +548,31 @@ export class AvatarStorageService {
       take:20,
       select:{id:true,objectKey:true}
     });
-    await this.db.$transaction(async (tx) => {
-      if (upload.kind === 'podcast-cover') {
-        await tx.podcast.update({ where: { id: podcast.id }, data: { coverImageUrl: `/api/v1/catalog/podcasts/${podcast.slug}/cover` } });
-      } else if (upload.kind === 'episode-cover') {
-        if (!upload.episodeId) throw new BadRequestException('Episode media is missing its episode ID');
-        await tx.episode.update({ where: { id: upload.episodeId }, data: { imageUrl: `/api/v1/catalog/episodes/${upload.episodeId}/cover` } });
-      } else {
-        if (!upload.episodeId) throw new BadRequestException('Episode media is missing its episode ID');
-        await tx.episode.update({ where: { id: upload.episodeId }, data: {
-          audioUrl: `/api/v1/catalog/episodes/${upload.episodeId}/audio`,
-          audioMimeType: upload.contentType,
-          audioFileSize: upload.expectedSize,
-          ...(input.durationSeconds !== undefined ? { durationSeconds: Math.max(0, Math.floor(input.durationSeconds)) } : {})
-        } });
-      }
-      await tx.podcastMediaUpload.update({ where: { id: upload.id }, data: { usedAt: new Date() } });
-      await tx.auditLog.create({ data: { actorUserId: input.userId, organizationId: input.organizationId, action: `podcast_media.${upload.kind}_uploaded`, targetType: upload.kind.startsWith('episode') ? 'episode' : 'podcast', targetId: upload.episodeId ?? podcast.id } });
-    });
+    try {
+      await this.db.$transaction(async (tx) => {
+        if (upload.kind === 'podcast-cover') {
+          await tx.podcast.update({ where: { id: podcast.id }, data: { coverImageUrl: `/api/v1/catalog/podcasts/${podcast.slug}/cover` } });
+        } else if (upload.kind === 'episode-cover') {
+          if (!upload.episodeId) throw new BadRequestException('Episode media is missing its episode ID');
+          await tx.episode.update({ where: { id: upload.episodeId }, data: { imageUrl: `/api/v1/catalog/episodes/${upload.episodeId}/cover` } });
+        } else {
+          if (!upload.episodeId) throw new BadRequestException('Episode media is missing its episode ID');
+          await tx.episode.update({ where: { id: upload.episodeId }, data: {
+            audioUrl: `/api/v1/catalog/episodes/${upload.episodeId}/audio`,
+            audioMimeType: upload.contentType,
+            audioFileSize: upload.expectedSize,
+            sourceUpdatedAt: new Date(),
+            ...(input.durationSeconds !== undefined ? { durationSeconds: Math.max(0, Math.floor(input.durationSeconds)) } : {})
+          } });
+        }
+        await tx.podcastMediaUpload.update({ where: { id: upload.id }, data: { usedAt: new Date() } });
+        await tx.auditLog.create({ data: { actorUserId: input.userId, organizationId: input.organizationId, action: `podcast_media.${upload.kind}_uploaded`, targetType: upload.kind.startsWith('episode') ? 'episode' : 'podcast', targetId: upload.episodeId ?? podcast.id } });
+      });
+    } catch (error) {
+      await fetch(this.sign('DELETE',upload.objectKey,60)).catch(()=>undefined);
+      await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{abortedAt:new Date()}}).catch(()=>undefined);
+      throw error;
+    }
     for (const oldUpload of previous) {
       const stillReferenced = await this.db.podcastMediaUpload.count({
         where:{objectKey:oldUpload.objectKey,usedAt:{not:null},NOT:{id:oldUpload.id}}
@@ -529,8 +619,12 @@ export class AvatarStorageService {
     let contentLength: string | null = String(total);
     const requestHeaders: Record<string,string> = {};
 
-    if (range && /^bytes=/.test(range.trim())) {
-      const match = range.trim().match(/^bytes=(\d*)-(\d*)$/);
+    if (range !== undefined) {
+      const trimmed = range.trim();
+      if (!trimmed.startsWith('bytes=')) {
+        return { status:416, body:null, contentType, contentLength:'0', acceptRanges:'bytes', contentRange:`bytes */${total}` };
+      }
+      const match = trimmed.match(/^bytes=(\d*)-(\d*)$/);
       if (!match) {
         return { status:416, body:null, contentType, contentLength:'0', acceptRanges:'bytes', contentRange:`bytes */${total}` };
       }
@@ -557,27 +651,63 @@ export class AvatarStorageService {
       requestHeaders.Range = `bytes=${start}-${end}`;
     }
 
+    const upstreamController = new AbortController();
+    const upstreamHeaderTimeout = setTimeout(() => upstreamController.abort(new Error('Upstream object-storage headers timed out')), 8000);
     let response: Response;
     try {
       response = await fetch(this.sign('GET', objectKey, 300), {
         method: 'GET',
         ...(range ? { headers: requestHeaders } : {}),
-        signal: AbortSignal.timeout(15000),
+        signal: upstreamController.signal,
         cache: 'no-store'
       });
+      clearTimeout(upstreamHeaderTimeout);
     } catch {
+      clearTimeout(upstreamHeaderTimeout);
       return null;
     }
-    if (status === 416) return null;
-    if (!response.ok && response.status !== 206) {
+    if (status === 206) {
+      if (response.status !== 206) {
+        if (response.status === 416) {
+          await response.body?.cancel().catch(() => undefined);
+          return { status:416, body:null, contentType, contentLength:'0', acceptRanges:'bytes', contentRange:`bytes */${total}` };
+        }
+        await response.body?.cancel().catch(() => undefined);
+        return null;
+      }
+      const upstreamRange = response.headers.get('content-range');
+      if (upstreamRange !== contentRange) {
+        await response.body?.cancel().catch(() => undefined);
+        return null;
+      }
+      const upstreamLength = Number(response.headers.get('content-length'));
+      if (!Number.isSafeInteger(upstreamLength) || upstreamLength !== Number(contentLength)) {
+        await response.body?.cancel().catch(() => undefined);
+        return null;
+      }
+    } else if (response.status !== 200) {
       if (response.status === 416) {
+        await response.body?.cancel().catch(() => undefined);
         return { status:416, body:null, contentType, contentLength:'0', acceptRanges:'bytes', contentRange:`bytes */${total}` };
       }
+      await response.body?.cancel().catch(() => undefined);
       return null;
+    }
+    if (status === 200) {
+      const upstreamLength = Number(response.headers.get('content-length'));
+      if (!Number.isSafeInteger(upstreamLength) || upstreamLength !== total) {
+        await response.body?.cancel().catch(() => undefined);
+        return null;
+      }
     }
     if (!response.body) return null;
     const body = Readable.fromWeb(response.body as never);
-    body.on('error', () => undefined);
+    body.on('error', () => {
+      response.body?.cancel().catch(() => undefined);
+    });
+    body.on('close', () => {
+      if (!body.readableEnded) response.body?.cancel().catch(() => undefined);
+    });
     return {
       status,
       body,

@@ -25,7 +25,17 @@ export async function processScheduledEpisodes(pool: Pool): Promise<{published:n
         const changed = await client.query(
           `UPDATE "episodes"
            SET "status"='PUBLISHED',"publishedAt"="scheduledAt","scheduledAt"=NULL,"updatedAt"=now()
-           WHERE "id"=$1 AND "status"='SCHEDULED' AND "scheduledAt" <= now() AND "audioUrl" IS NOT NULL
+            WHERE "id"=$1
+              AND "status"='SCHEDULED'
+              AND "scheduledAt" <= now()
+              AND "audioUrl" IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM "podcasts" p
+                WHERE p."id"="episodes"."podcastId"
+                  AND p."status"='PUBLISHED'
+                  AND p."visibility"='PUBLIC'
+                  AND p."deletedAt" IS NULL
+              )
            RETURNING "id"`,
           [episode.id]
         );

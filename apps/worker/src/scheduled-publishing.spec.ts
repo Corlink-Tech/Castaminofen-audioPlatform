@@ -20,6 +20,12 @@ describe('scheduled publishing', () => {
     expect(queries).toContain('COMMIT');
     expect(queries.some(sql=>sql.includes('FOR UPDATE OF e SKIP LOCKED'))).toBe(true);
     expect(queries.some(sql=>sql.includes('"totalEpisodes"'))).toBe(true);
+    expect(queries.some(sql =>
+      sql.includes('p."status"=\'PUBLISHED\'') &&
+      sql.includes('p."visibility"=\'PUBLIC\'') &&
+      sql.includes('p."deletedAt" IS NULL')
+    )).toBe(true);
+    expect(queries.some(sql=>sql.includes("'SCHEDULED'"))).toBe(true);
   });
 
   it('rolls back and releases the client when publishing fails', async () => {

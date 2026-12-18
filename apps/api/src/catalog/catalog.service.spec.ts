@@ -58,4 +58,117 @@ describe('CatalogService creator studio', () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ['bytes=0-0', 0, 0],
+    ['bytes=0-1023', 0, 1023],
+    ['bytes=1024-', 1024, 2047],
+    ['bytes=-1024', 1024, 2047],
+  ])('returns a verified 206 stream for %s', async (range,start,end) => {
+    process.env.S3_ENDPOINT='http://localhost:9000';
+    process.env.S3_PUBLIC_ENDPOINT='http://localhost:9000';
+    process.env.S3_BUCKET='audio-local';
+    process.env.S3_ACCESS_KEY='test';
+    process.env.S3_SECRET_KEY='test-secret';
+    const fetchMock = vi.fn(async (_url:string|URL|Request, init?:RequestInit) => {
+      if (init?.method === 'HEAD') return new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'2048'}});
+      const stream = new ReadableStream({start(controller){controller.enqueue(new Uint8Array(end-start+1));controller.close();}});
+      return new Response(stream,{status:206,headers:{'content-type':'audio/mpeg','content-length':String(end-start+1),'content-range':`bytes ${start}-${end}/2048`}});
+    });
+    vi.stubGlobal('fetch',fetchMock);
+    const storage = new AvatarStorageService({} as never);
+    const media = await storage.readObject('podcasts/test/audio.mp3',range);
+    expect(media).toMatchObject({
+      status:206,
+      contentRange:`bytes ${start}-${end}/2048`,
+      contentLength:String(end-start+1)
+    });
+    expect(media?.body).toBeTruthy();
+  });
+
+  it.each([
+    ['bytes=3000-4000', 'bytes */2048'],
+    ['bytes=bad', 'bytes */2048'],
+    ['items=0-1', 'bytes */2048'],
+  ])('returns HTTP 416 for %s', async (range,contentRange) => {
+    process.env.S3_ENDPOINT='http://localhost:9000';
+    process.env.S3_BUCKET='audio-local';
+    process.env.S3_ACCESS_KEY='test';
+    process.env.S3_SECRET_KEY='test-secret';
+    vi.stubGlobal('fetch',vi.fn(async (_url:string|URL|Request, init?:RequestInit) =>
+      init?.method === 'HEAD'
+        ? new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'2048'}})
+        : new Response(null,{status:500})
+    ));
+    const storage = new AvatarStorageService({} as never);
+    await expect(storage.readObject('podcasts/test/audio.mp3',range)).resolves.toMatchObject({
+      status:416,
+      contentRange
+    });
+  });
+
+  it('returns 416 for ranges on an empty object', async () => {
+    process.env.S3_ENDPOINT='http://localhost:9000';
+    process.env.S3_BUCKET='audio-local';
+    process.env.S3_ACCESS_KEY='test';
+    process.env.S3_SECRET_KEY='test-secret';
+    vi.stubGlobal('fetch',vi.fn(async () => new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'0'}})));
+    const storage = new AvatarStorageService({} as never);
+    await expect(storage.readObject('podcasts/test/audio.mp3','bytes=0-0')).resolves.toMatchObject({
+      status:416,
+      contentRange:'bytes */0'
+    });
+  });
+
+  it('does not impose the 15-second abort signal on an active upstream body', async () => {
+    process.env.S3_ENDPOINT='http://localhost:9000';
+    process.env.S3_BUCKET='audio-local';
+    process.env.S3_ACCESS_KEY='test';
+    process.env.S3_SECRET_KEY='test-secret';
+    vi.stubGlobal('fetch',vi.fn(async (_url:string|URL|Request, init?:RequestInit) => {
+      if (init?.method === 'HEAD') return new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'16'}});
+      const stream = new ReadableStream({
+        start(controller) {
+          setTimeout(() => {
+            controller.enqueue(new Uint8Array([1]));
+            controller.close();
+          }, 16000);
+        }
+      });
+      return new Response(stream,{status:200,headers:{'content-type':'audio/mpeg','content-length':'16'}});
+    }));
+    const storage = new AvatarStorageService({} as never);
+    const media = await storage.readObject('podcasts/test/long.mp3');
+    expect(media?.status).toBe(200);
+    expect(media?.body).toBeTruthy();
+    const received = await new Promise<string>((resolve,reject) => {
+      let bytes = 0;
+      media?.body?.on('data',(chunk:Buffer) => { bytes += chunk.length; });
+      media?.body?.on('end',() => resolve(String(bytes)));
+      media?.body?.on('error',reject);
+    });
+    expect(received).toBe('1');
+  }, 20000);
+
+  it('cancels the upstream Web stream when the browser disconnects', async () => {
+    process.env.S3_ENDPOINT='http://localhost:9000';
+    process.env.S3_BUCKET='audio-local';
+    process.env.S3_ACCESS_KEY='test';
+    process.env.S3_SECRET_KEY='test-secret';
+    let cancelled = false;
+    vi.stubGlobal('fetch',vi.fn(async (_url:string|URL|Request, init?:RequestInit) => {
+      if (init?.method === 'HEAD') return new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'4'}});
+      const stream = new ReadableStream({
+        cancel() { cancelled = true; },
+        start(controller) { controller.enqueue(new Uint8Array([1,2,3,4])); }
+      });
+      return new Response(stream,{status:200,headers:{'content-type':'audio/mpeg','content-length':'4'}});
+    }));
+    const storage = new AvatarStorageService({} as never);
+    const media = await storage.readObject('podcasts/test/disconnect.mp3');
+    expect(media?.body).toBeTruthy();
+    media?.body?.destroy();
+    await new Promise(resolve => setTimeout(resolve,10));
+    expect(cancelled).toBe(true);
+  });
 });

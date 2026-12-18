@@ -35,7 +35,6 @@ export class RedisThrottlerStorage implements ThrottlerStorage, OnApplicationShu
 
   constructor() {
     this.redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6390', {
-      lazyConnect: true,
       maxRetriesPerRequest: 1,
       enableOfflineQueue: false,
       connectTimeout: 5000,
