@@ -407,28 +407,30 @@ export class AvatarStorageService {
     if (sorted.some((part,index)=>!Number.isInteger(part.partNumber) || part.partNumber<1 || part.partNumber>10000 || !/^"?[A-Za-z0-9-]+"?$/.test(part.etag) || (index>0 && sorted[index-1]!.partNumber >= part.partNumber))) {
       throw new BadRequestException('Multipart parts are invalid or duplicated');
     }
-    const listed = await this.multipartListParts({
-      userId:input.userId,podcastId:input.podcastId,objectKey:input.objectKey,uploadId:input.uploadId
-    }).catch((error) => {
-      if (error instanceof NotFoundException) throw error;
-      throw error;
-    });
-    const listedSorted = listed.parts;
-    if (listedSorted.length !== sorted.length ||
-        listedSorted.some((part,index) => part.partNumber !== sorted[index]?.partNumber ||
-          part.etag !== sorted[index]?.etag.replace(/"/g,''))) {
-      throw new BadRequestException('Multipart parts do not match the uploaded object');
-    }
-    if (listedSorted.some((part,index) => index === 0 ? part.partNumber !== 1 : part.partNumber !== listedSorted[index-1]!.partNumber + 1)) {
-      throw new BadRequestException('Multipart part sequence is invalid');
-    }
-    const uploadedSize = listedSorted.reduce((total,part) => total+part.size,0);
-    if (!Number.isSafeInteger(uploadedSize) || BigInt(uploadedSize) !== upload.expectedSize) {
-      await this.db.podcastMediaUpload.updateMany({
-        where:{id:upload.id,usedAt:null,abortedAt:null,completionStartedAt:null},
-        data:{abortedAt:new Date(),lastError:'Completed multipart upload size did not match the approved upload'}
-      }).catch(()=>undefined);
-      throw new BadRequestException('Completed multipart upload size does not match the approved upload');
+    if (!upload.storageCompletedAt) {
+      const listed = await this.multipartListParts({
+        userId:input.userId,podcastId:input.podcastId,objectKey:input.objectKey,uploadId:input.uploadId
+      }).catch((error) => {
+        if (error instanceof NotFoundException) throw error;
+        throw error;
+      });
+      const listedSorted = listed.parts;
+      if (listedSorted.length !== sorted.length ||
+          listedSorted.some((part,index) => part.partNumber !== sorted[index]?.partNumber ||
+            part.etag !== sorted[index]?.etag.replace(/"/g,''))) {
+        throw new BadRequestException('Multipart parts do not match the uploaded object');
+      }
+      if (listedSorted.some((part,index) => index === 0 ? part.partNumber !== 1 : part.partNumber !== listedSorted[index-1]!.partNumber + 1)) {
+        throw new BadRequestException('Multipart part sequence is invalid');
+      }
+      const uploadedSize = listedSorted.reduce((total,part) => total+part.size,0);
+      if (!Number.isSafeInteger(uploadedSize) || BigInt(uploadedSize) !== upload.expectedSize) {
+        await this.db.podcastMediaUpload.updateMany({
+          where:{id:upload.id,usedAt:null,abortedAt:null,completionStartedAt:null},
+          data:{abortedAt:new Date(),lastError:'Completed multipart upload size did not match the approved upload'}
+        }).catch(()=>undefined);
+        throw new BadRequestException('Completed multipart upload size does not match the approved upload');
+      }
     }
     const leaseStartedAt = new Date();
     const lease = await this.db.podcastMediaUpload.updateMany({

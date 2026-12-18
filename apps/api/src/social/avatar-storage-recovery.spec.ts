@@ -73,7 +73,9 @@ describe('multipart upload recovery unit tests', () => {
       episode:{update:vi.fn().mockResolvedValue({})}
     };
     vi.stubGlobal('fetch',vi.fn(async (_url,init) => {
-      if (init?.method === 'GET') return new Response('<ListPartsResult><Part><PartNumber>1</PartNumber><ETag>&quot;etag&quot;</ETag><Size>10</Size></Part></ListPartsResult>',{status:200});
+      if (init?.method === 'GET') {
+        return new Response('<ListPartsResult><Part><PartNumber>1</PartNumber><ETag>&quot;etag&quot;</ETag><Size>10</Size></Part></ListPartsResult>',{status:200});
+      }
       if (init?.method === 'POST') return new Response(null,{status:200});
       return new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'10'}});
     }));
@@ -105,7 +107,11 @@ describe('multipart upload recovery unit tests', () => {
       })
     };
     vi.stubGlobal('fetch',vi.fn(async (_url,init) => {
-      if (init?.method === 'GET') return new Response('<ListPartsResult><Part><PartNumber>1</PartNumber><ETag>&quot;etag&quot;</ETag><Size>10</Size></Part></ListPartsResult>',{status:200});
+      if (init?.method === 'GET') {
+        return state.storageCompletedAt
+          ? new Response(null,{status:404})
+          : new Response('<ListPartsResult><Part><PartNumber>1</PartNumber><ETag>&quot;etag&quot;</ETag><Size>10</Size></Part></ListPartsResult>',{status:200});
+      }
       if (init?.method === 'POST') { postCount++; return new Response(null,{status:200}); }
       return new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'10'}});
     }));
