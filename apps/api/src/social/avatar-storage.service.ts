@@ -385,7 +385,7 @@ export class AvatarStorageService {
     userId:string; organizationId:string; podcastId:string; episodeId:string; objectKey:string; uploadId:string;
     durationSeconds?:number; parts:Array<{partNumber:number;etag:string}>;
   }) {
-    let upload = await this.db.podcastMediaUpload.findFirst({
+    const upload = await this.db.podcastMediaUpload.findFirst({
       where:{userId:input.userId,podcastId:input.podcastId,episodeId:input.episodeId,objectKey:input.objectKey,uploadId:input.uploadId,uploadMode:'MULTIPART',usedAt:null,abortedAt:null,expiresAt:{gt:new Date()}},
       select:{id:true,contentType:true,expectedSize:true,episodeId:true,completionStartedAt:true,storageCompletedAt:true,abortRequestedAt:true}
     });
@@ -398,13 +398,10 @@ export class AvatarStorageService {
       return {uploaded:true,objectKey:input.objectKey,publicUrl:`/api/v1/catalog/episodes/${input.episodeId}/audio`,size:Number(completed.expectedSize),contentType:completed.contentType};
     }
     if (upload.abortRequestedAt) throw new ConflictException('Multipart upload is being cancelled');
-    const staleLease = !upload.completionStartedAt || upload.completionStartedAt.getTime() < Date.now()-5*60*1000;
-    if (!staleLease) throw new ConflictException('Multipart completion is already in progress');
-    const lease = await this.db.podcastMediaUpload.updateMany({
-      where:{id:upload.id,usedAt:null,abortedAt:null,abortRequestedAt:null,OR:[{completionStartedAt:null},{completionStartedAt:{lt:new Date(Date.now()-5*60*1000)}}]},
-      data:{completionStartedAt:new Date(),lastError:null}
-    });
-    if (lease.count !== 1) throw new ConflictException('Multipart completion is already in progress');
+    const leaseThreshold = new Date(Date.now()-5*60*1000);
+    if (upload.completionStartedAt && upload.completionStartedAt >= leaseThreshold) {
+      throw new ConflictException('Multipart completion is already in progress');
+    }
     if (!Array.isArray(input.parts) || input.parts.length < 1 || input.parts.length > 10000) throw new BadRequestException('Multipart part list is invalid');
     const sorted = [...input.parts].sort((a,b)=>a.partNumber-b.partNumber);
     if (sorted.some((part,index)=>!Number.isInteger(part.partNumber) || part.partNumber<1 || part.partNumber>10000 || !/^"?[A-Za-z0-9-]+"?$/.test(part.etag) || (index>0 && sorted[index-1]!.partNumber >= part.partNumber))) {
@@ -427,9 +424,24 @@ export class AvatarStorageService {
     }
     const uploadedSize = listedSorted.reduce((total,part) => total+part.size,0);
     if (!Number.isSafeInteger(uploadedSize) || BigInt(uploadedSize) !== upload.expectedSize) {
-      await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{abortedAt:new Date()}}).catch(()=>undefined);
+      await this.db.podcastMediaUpload.updateMany({
+        where:{id:upload.id,usedAt:null,abortedAt:null,completionStartedAt:null},
+        data:{abortedAt:new Date(),lastError:'Completed multipart upload size did not match the approved upload'}
+      }).catch(()=>undefined);
       throw new BadRequestException('Completed multipart upload size does not match the approved upload');
     }
+    const leaseStartedAt = new Date();
+    const lease = await this.db.podcastMediaUpload.updateMany({
+      where:{
+        id:upload.id,
+        usedAt:null,
+        abortedAt:null,
+        abortRequestedAt:null,
+        OR:[{completionStartedAt:null},{completionStartedAt:{lt:leaseThreshold}}]
+      },
+      data:{completionStartedAt:leaseStartedAt,lastError:null}
+    });
+    if (lease.count !== 1) throw new ConflictException('Multipart completion is already in progress');
     if (!upload.storageCompletedAt) {
       const xml = `<CompleteMultipartUpload>${sorted.map(part=>`<Part><PartNumber>${part.partNumber}</PartNumber><ETag>${this.xmlEscape(part.etag.replace(/"/g,''))}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
       const completeUrl = this.sign('POST',input.objectKey,300,undefined,undefined,false,{uploadId:input.uploadId});
@@ -437,42 +449,44 @@ export class AvatarStorageService {
       try {
         response = await fetch(completeUrl,{method:'POST',headers:{'Content-Type':'application/xml'},body:xml,signal:AbortSignal.timeout(30000)});
       } catch (error) {
-        await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{lastError:error instanceof Error?error.message:'Storage completion failed',completionStartedAt:null}}).catch(()=>undefined);
+        await this.db.podcastMediaUpload.updateMany({where:{id:upload.id,completionStartedAt:leaseStartedAt},data:{lastError:error instanceof Error?error.message:'Storage completion failed',completionStartedAt:null}}).catch(()=>undefined);
         throw new ServiceUnavailableException('Could not complete multipart upload');
       }
       if (!response.ok) {
         // A 409/no-upload response can follow a lost response after storage completed.
         // HEAD is authoritative; proceed only if the object is actually visible.
         if (response.status !== 409) {
-          await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{lastError:`Storage completion failed with HTTP ${response.status}`,completionStartedAt:null}}).catch(()=>undefined);
+          await this.db.podcastMediaUpload.updateMany({where:{id:upload.id,completionStartedAt:leaseStartedAt},data:{lastError:`Storage completion failed with HTTP ${response.status}`,completionStartedAt:null}}).catch(()=>undefined);
           throw new BadRequestException(`Could not complete multipart upload (HTTP ${response.status})`);
         }
       } else {
-        await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{storageCompletedAt:new Date()}}).catch(()=>undefined);
+        await this.db.podcastMediaUpload.updateMany({where:{id:upload.id,completionStartedAt:leaseStartedAt},data:{storageCompletedAt:new Date()}}).catch(()=>undefined);
       }
     }
     let head: Response;
     try {
       head = await fetch(this.sign('HEAD',input.objectKey,60),{method:'HEAD',signal:AbortSignal.timeout(8000),cache:'no-store'});
     } catch (error) {
-      await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{lastError:error instanceof Error?error.message:'Could not verify completed object',completionStartedAt:null}}).catch(()=>undefined);
+      await this.db.podcastMediaUpload.updateMany({where:{id:upload.id,completionStartedAt:leaseStartedAt},data:{lastError:error instanceof Error?error.message:'Could not verify completed object',completionStartedAt:null}}).catch(()=>undefined);
       throw new ServiceUnavailableException('Could not verify completed multipart upload');
     }
     if (!head.ok) {
-      await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{lastError:`Completed object is not visible (HTTP ${head.status})`,completionStartedAt:null}}).catch(()=>undefined);
+      await this.db.podcastMediaUpload.updateMany({where:{id:upload.id,completionStartedAt:leaseStartedAt},data:{lastError:`Completed object is not visible (HTTP ${head.status})`,completionStartedAt:null}}).catch(()=>undefined);
       throw new BadRequestException('Completed multipart object is not visible');
     }
     const actualType = head.headers.get('content-type')?.split(';')[0]?.trim();
     const actualSize = Number(head.headers.get('content-length'));
     if (actualType !== upload.contentType || !Number.isSafeInteger(actualSize) || BigInt(actualSize) !== upload.expectedSize) {
-      await fetch(this.sign('DELETE',input.objectKey,60)).catch(()=>undefined);
-      await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{abortedAt:new Date(),completionStartedAt:null,lastError:'Completed multipart metadata did not match the approved upload'}}).catch(()=>undefined);
+      await this.db.podcastMediaUpload.updateMany({
+        where:{id:upload.id,completionStartedAt:leaseStartedAt},
+        data:{completionStartedAt:null,lastError:'Completed multipart metadata did not match the approved upload'}
+      }).catch(()=>undefined);
       throw new BadRequestException('Completed multipart upload metadata does not match the approved upload');
     }
     try {
       await this.db.$transaction(async (tx) => {
         const claimed = await tx.podcastMediaUpload.updateMany({
-          where:{id:upload.id,usedAt:null,abortedAt:null,abortRequestedAt:null},
+          where:{id:upload.id,usedAt:null,abortedAt:null,abortRequestedAt:null,completionStartedAt:leaseStartedAt},
           data:{usedAt:new Date(),completedAt:new Date(),storageCompletedAt:new Date(),completionStartedAt:null,lastError:null}
         });
         if (claimed.count !== 1) throw new ConflictException('Multipart completion is already in progress');
@@ -486,8 +500,8 @@ export class AvatarStorageService {
     } catch (error) {
       // Storage completed successfully. Keep the object and recovery record for a retry
       // instead of deleting the only durable copy or permanently cancelling the session.
-      await this.db.podcastMediaUpload.update({
-        where:{id:upload.id},
+      await this.db.podcastMediaUpload.updateMany({
+        where:{id:upload.id,completionStartedAt:leaseStartedAt},
         data:{storageCompletedAt:new Date(),completionStartedAt:null,lastError:error instanceof Error?error.message:'Database registration failed'}
       }).catch(()=>undefined);
       throw error;
@@ -512,22 +526,35 @@ export class AvatarStorageService {
       select:{id:true,completionStartedAt:true,abortRequestedAt:true}
     });
     if (!upload) throw new NotFoundException('Multipart upload session not found');
-    if (upload.completionStartedAt && upload.completionStartedAt.getTime() >= Date.now()-5*60*1000) {
-      throw new ConflictException('Multipart completion is in progress');
-    }
+    const abortRequestedAt = new Date();
+    const leaseThreshold = new Date(Date.now()-5*60*1000);
     const requested = await this.db.podcastMediaUpload.updateMany({
-      where:{id:upload.id,usedAt:null,abortedAt:null,OR:[{abortRequestedAt:null},{abortRequestedAt:{not:null}}]},
-      data:{abortRequestedAt:new Date(),completionStartedAt:null,lastError:null}
+      where:{
+        id:upload.id,
+        usedAt:null,
+        abortedAt:null,
+        OR:[
+          {completionStartedAt:null},
+          {completionStartedAt:{lt:leaseThreshold}}
+        ]
+      },
+      data:{abortRequestedAt,completionStartedAt:null,lastError:null}
     });
     if (requested.count !== 1) throw new ConflictException('Multipart upload is already being cancelled');
     const abortResponse = await fetch(this.sign('DELETE',input.objectKey,300,undefined,undefined,false,{uploadId:input.uploadId}),{
       method:'DELETE',signal:AbortSignal.timeout(15000)
     }).catch(()=>null);
     if (!abortResponse?.ok) {
-      await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{lastError:'Object storage abort failed'}}).catch(()=>undefined);
+      await this.db.podcastMediaUpload.updateMany({
+        where:{id:upload.id,abortRequestedAt},
+        data:{lastError:'Object storage abort failed'}
+      }).catch(()=>undefined);
       throw new ServiceUnavailableException('Could not abort multipart upload in object storage');
     }
-    await this.db.podcastMediaUpload.update({where:{id:upload.id},data:{abortedAt:new Date(),abortRequestedAt:null,completionStartedAt:null,lastError:null}});
+    await this.db.podcastMediaUpload.updateMany({
+      where:{id:upload.id,abortRequestedAt},
+      data:{abortedAt:new Date(),abortRequestedAt:null,completionStartedAt:null,lastError:null}
+    });
     return {aborted:true};
   }
 
