@@ -43,4 +43,16 @@ describe('scheduled publishing', () => {
     expect(client.query).toHaveBeenCalledWith('ROLLBACK');
     expect(client.release).toHaveBeenCalled();
   });
+
+  it('is a no-op when no episode is due', async () => {
+    const client = {
+      query: vi.fn(async (sql:string) => sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK'
+        ? {rows:[]}
+        : sql.includes('SELECT e."id"') ? {rows:[]} : {rows:[],rowCount:0}),
+      release: vi.fn()
+    };
+    const pool = {connect:vi.fn(async()=>client)} as unknown as Pool;
+    await expect(processScheduledEpisodes(pool)).resolves.toEqual({published:0});
+    expect(client.query).not.toHaveBeenCalledWith(expect.stringContaining('UPDATE "podcasts"'), expect.anything());
+  });
 });

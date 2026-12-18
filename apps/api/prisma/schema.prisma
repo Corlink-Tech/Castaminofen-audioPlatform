@@ -1216,6 +1216,10 @@ model PodcastMediaUpload {
   partSize     Int?
   completedAt  DateTime? @db.Timestamptz(3)
   abortedAt    DateTime? @db.Timestamptz(3)
+  completionStartedAt DateTime? @db.Timestamptz(3)
+  storageCompletedAt  DateTime? @db.Timestamptz(3)
+  abortRequestedAt    DateTime? @db.Timestamptz(3)
+  lastError           String? @db.VarChar(1000)
   createdAt    DateTime @default(now()) @db.Timestamptz(3)
   podcast      Podcast  @relation(fields: [podcastId], references: [id], onDelete: Cascade)
 

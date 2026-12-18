@@ -171,4 +171,44 @@ describe('CatalogService creator studio', () => {
     await new Promise(resolve => setTimeout(resolve,10));
     expect(cancelled).toBe(true);
   });
+
+  it('rejects incorrect full-object upstream Content-Length', async () => {
+    process.env.S3_ENDPOINT='http://localhost:9000';
+    process.env.S3_BUCKET='audio-local';
+    process.env.S3_ACCESS_KEY='test';
+    process.env.S3_SECRET_KEY='test-secret';
+    vi.stubGlobal('fetch',vi.fn(async (_url:string|URL|Request, init?:RequestInit) => {
+      if (init?.method === 'HEAD') return new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'100'}});
+      return new Response(new ReadableStream(),{status:200,headers:{'content-length':'99'}});
+    }));
+    const storage = new AvatarStorageService({} as never);
+    await expect(storage.readObject('podcasts/test/wrong-length.mp3')).resolves.toBeNull();
+  });
+
+  it('rejects incorrect upstream Content-Range and Content-Length', async () => {
+    process.env.S3_ENDPOINT='http://localhost:9000';
+    process.env.S3_BUCKET='audio-local';
+    process.env.S3_ACCESS_KEY='test';
+    process.env.S3_SECRET_KEY='test-secret';
+    vi.stubGlobal('fetch',vi.fn(async (_url:string|URL|Request, init?:RequestInit) => {
+      if (init?.method === 'HEAD') return new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'100'}});
+      return new Response(new ReadableStream(),{status:206,headers:{'content-range':'bytes 0-9/90','content-length':'10'}});
+    }));
+    const storage = new AvatarStorageService({} as never);
+    await expect(storage.readObject('podcasts/test/wrong-range.mp3','bytes=0-9')).resolves.toBeNull();
+  });
+
+  it('returns storage errors instead of a buffered fallback', async () => {
+    process.env.S3_ENDPOINT='http://localhost:9000';
+    process.env.S3_BUCKET='audio-local';
+    process.env.S3_ACCESS_KEY='test';
+    process.env.S3_SECRET_KEY='test-secret';
+    vi.stubGlobal('fetch',vi.fn(async (_url:string|URL|Request, init?:RequestInit) =>
+      init?.method === 'HEAD'
+        ? new Response(null,{status:200,headers:{'content-type':'audio/mpeg','content-length':'100'}})
+        : new Response(null,{status:503})
+    ));
+    const storage = new AvatarStorageService({} as never);
+    await expect(storage.readObject('podcasts/test/storage-error.mp3')).resolves.toBeNull();
+  });
 });
